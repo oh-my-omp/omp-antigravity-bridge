@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { FileOperations, SessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
-import type { CustomMessagePayload, ExtensionTheme, MessageRenderer } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
 import { type JSX, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import type { NativeDisplayEvent, NativeStepsMode, PollRunData } from "../contracts.ts";
 
@@ -17,11 +17,7 @@ export const ACP_MUTATING_TOOLS: ReadonlySet<string> = new Set([
 	"multi_replace_file_content",
 ]);
 
-export interface CardHost {
-	registerMessageRenderer<T = unknown>(customType: string, renderer: MessageRenderer<T>): void;
-	sendMessage<T = unknown>(message: CustomMessagePayload<T>): void;
-	appendEntry(customType: string, data?: unknown): void;
-}
+export type CardHost = Pick<ExtensionAPI, "registerMessageRenderer" | "sendMessage" | "appendEntry">;
 
 function node<K extends keyof JSX.IntrinsicElements>(kind: K, props: JSX.IntrinsicElements[K] & Parameters<typeof jsx>[1]): JSXNode {
 	return jsx(kind, props);
