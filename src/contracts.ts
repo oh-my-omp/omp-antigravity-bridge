@@ -181,9 +181,7 @@ export interface ApprovalRequestPayload {
 	readonly cwd?: string;
 }
 
-export type ApprovalDecision =
-	| { readonly allow: true }
-	| { readonly allow: false; readonly reason: string };
+export type ApprovalDecision = { readonly allow: true } | { readonly allow: false; readonly reason: string };
 
 export interface NativeDisplayEvent {
 	readonly callId?: string;
@@ -228,12 +226,7 @@ export interface McpToolCallResult {
 
 export interface McpBridgeDeps {
 	listTools(): readonly BridgedToolSpec[];
-	onToolCall(
-		callId: string,
-		name: string,
-		args: Readonly<Record<string, unknown>>,
-		signal: AbortSignal,
-	): Promise<McpToolCallResult>;
+	onToolCall(callId: string, name: string, args: Readonly<Record<string, unknown>>, signal: AbortSignal): Promise<McpToolCallResult>;
 	onApproval?(ticket: string, payload: ApprovalRequestPayload): void;
 }
 
@@ -260,11 +253,7 @@ export interface BridgeAttachResult {
 	readonly first: boolean;
 }
 
-export type BridgeStreamSimple = (
-	model: Model<Api>,
-	context: Context,
-	options?: SimpleStreamOptions,
-) => AssistantMessageEventStream;
+export type BridgeStreamSimple = (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
 
 export interface SessionPort {
 	readonly kind: SessionKind;
