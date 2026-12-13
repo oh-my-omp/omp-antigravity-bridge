@@ -6,8 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- Native oh-my-omp Antigravity (`agy acp`) model provider (`antigravity/*`) with full effort/thinking support, live model catalog discovery, and accurate `usage.contextTokens` tracking.
-- Localhost Streamable HTTP MCP tool bridge with per-session route tokens, round-trip execution through OMP's native tool loop, slow-call escalation/polling (`bridge_poll_result`), and `activate_skill` catalog exposure.
-- Fail-closed native approval gate (`antigravity_native_approval`) wired through `omompTool`, session `ctx.cwd` target keys, and OMP's `tools.approvalMode` / `tools.approval` / `tools.restrictedFolders`.
-- Self-gating context digest with 96 KB ACP message budgeting, compaction rotation, staged-home path canonicalization, and retry-resume recovery.
-- Native JSX card renderers, inline thinking step traces, `/agy` command suite, and `AskAntigravity` one-shot delegation tool.
+- Native oh-my-omp Antigravity (`agy acp`) model provider (`antigravity/*`) with full effort/thinking support, live model catalog discovery, `leanAgent` mode, and accurate `usage.contextTokens` tracking.
+- Localhost Streamable HTTP MCP tool bridge with per-session route tokens, round-trip execution through OMP's native tool loop, slow-call escalation/polling (`bridge_poll_result`), `activate_skill`, per-session tool hiding, and `direct-tools.txt` overrides.
+- Fail-closed native approval gate (`antigravity_native_approval`) wrapped with `omompTool`, `PreToolUse` hook merging into private ACP homes, session `ctx.cwd` target keys, concurrent dialog lock, and OMP `tools.approvalMode` / `tools.approval` / `tools.restrictedFolders` integration.
+- Self-gating G1 context digest and full `handoff: "sync"` mode with 96 KB text / 3 MiB image budgeting, `prompt-append.md`, compaction rotation, staged-home path canonicalization, mid-session model-switch handoff toast, and retry-resume recovery.
+- Native background task watcher (`backgroundWatch`) with `/reload` re-arming, subagent roster (`/agy subagents`), 14-day rotated daily NDJSON support logs (`/agy logs`), live footer usage status, and first-run `agy` CLI setup/version checker.
+- Native JSX card renderers, inline thinking step traces, complete `/agy` command suite, full-parameter `AskAntigravity` (`mode`, `effort`, `digest`, `includeContext`, `background`), and opt-in verified `agy_web_search` / `agy_read_url` tools.

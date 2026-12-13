@@ -25,12 +25,14 @@ import {
 	OMP_SKILLS_INTRO,
 	stripMcpToolCommandsSection,
 } from "../src/host/context.ts";
+import { DIRECT_TOOLS_FILENAME, directToolsPath, readDirectTools } from "../src/host/direct-tools.ts";
 import {
 	createBridgeSettingsStore,
 	DEFAULT_BRIDGE_SETTINGS,
 	loadBridgeSettings,
 	resolveBridgeSettings,
 } from "../src/host/plugin-settings.ts";
+import { PROMPT_APPEND_FILENAME, promptAppendPath, readPromptAppend } from "../src/host/prompt-append.ts";
 import {
 	activateSkillSchema,
 	catalogSummary,
@@ -75,7 +77,16 @@ import {
 	resolveAgyBinary,
 	tailAgyTaskLog,
 } from "../src/util/agy-cli.ts";
+import {
+	agyInstallCommand,
+	agyMissingMessage,
+	agyUpdateMessage,
+	createAgySetupChecker,
+	hasAntigravityAuthMetadata,
+	runAgyOfficialInstaller,
+} from "../src/util/agy-setup.ts";
 import { writeJsonAtomic, writeTextAtomic } from "../src/util/atomic-write.ts";
+import { createDailyLogger, defaultLogsDir } from "../src/util/daily-log.ts";
 import { formatInlineDiff } from "../src/util/diff.ts";
 import { redactText, redactValue } from "../src/util/redact.ts";
 
@@ -111,8 +122,11 @@ describe("host/plugin-settings", () => {
 				approvalsGateMode: "dedicated",
 				approvalsMode: "ask",
 				digest: false,
+				handoff: "sync",
 				systemPrompt: false,
 				askTool: false,
+				webTools: true,
+				backgroundWatch: false,
 				leanAgent: true,
 				readOnly: true,
 				turnTimeoutMin: 20,
@@ -130,8 +144,11 @@ describe("host/plugin-settings", () => {
 				AGY_APPROVALS_GATE_MODE: "off",
 				AGY_APPROVALS_MODE: "deny",
 				AGY_DIGEST: "true",
+				AGY_HANDOFF: "digest",
 				AGY_SYSTEM_PROMPT: "1",
 				AGY_ASK_TOOL: "yes",
+				AGY_WEB_TOOLS: "0",
+				AGY_BACKGROUND_WATCH: "true",
 				AGY_LEAN_AGENT: "false",
 				AGY_READ_ONLY: "0",
 				AGY_TURN_TIMEOUT_MIN: "30",
@@ -151,8 +168,11 @@ describe("host/plugin-settings", () => {
 			approvalsGateMode: "off",
 			approvalsMode: "deny",
 			digest: true,
+			handoff: "digest",
 			systemPrompt: true,
 			askTool: true,
+			webTools: false,
+			backgroundWatch: true,
 			leanAgent: false,
 			readOnly: false,
 			turnTimeoutMin: 30,
@@ -169,17 +189,26 @@ describe("host/plugin-settings", () => {
 		const resolved = resolveBridgeSettings(
 			{
 				bridgeTools: "invalid",
+				handoff: "unknown",
+				webTools: "maybe",
+				backgroundWatch: "nope",
 				turnTimeoutMin: -5,
 				defaultThinking: "ultra",
 			},
 			{
 				AGY_BRIDGE_TOOLS: "bogus",
+				AGY_HANDOFF: "nope",
+				AGY_WEB_TOOLS: "unsure",
+				AGY_BACKGROUND_WATCH: "later",
 				AGY_TURN_TIMEOUT_MIN: "NaN",
 				AGY_INACTIVITY_TIMEOUT_MIN: "0",
 				AGY_DIGEST: "maybe",
 			},
 		);
 		expect(resolved.bridgeTools).toBe("all");
+		expect(resolved.handoff).toBe("digest");
+		expect(resolved.webTools).toBe(false);
+		expect(resolved.backgroundWatch).toBe(true);
 		expect(resolved.turnTimeoutMin).toBe(15);
 		expect(resolved.inactivityTimeoutMin).toBe(5);
 		expect(resolved.digest).toBe(true);
@@ -686,5 +715,202 @@ describe("util/agy-cli", () => {
 		expect(tasks).toHaveLength(1);
 		expect(tasks[0]?.id).toBe(1);
 		expect(await tailAgyTaskLog(log1, 6)).toBe("abcdef");
+	});
+});
+
+describe("host/direct-tools", () => {
+	test("returns empty set when file is missing and parses comments, blanks, BOM, and duplicates", () => {
+		const agentDir = makeTempDir("omp-bridge-direct-tools-");
+		expect(DIRECT_TOOLS_FILENAME).toBe("direct-tools.txt");
+		expect(directToolsPath(agentDir)).toBe(path.join(agentDir, "antigravity-bridge", "direct-tools.txt"));
+		expect(readDirectTools(agentDir).size).toBe(0);
+
+		const filePath = directToolsPath(agentDir);
+		fs.mkdirSync(path.dirname(filePath), { recursive: true });
+		fs.writeFileSync(filePath, "\uFEFF# comment\n\n  my_tool  \r\nother_tool\n# another\nmy_tool\n   \n");
+		expect([...readDirectTools(agentDir)]).toEqual(["my_tool", "other_tool"]);
+	});
+});
+
+describe("host/prompt-append", () => {
+	test("returns undefined when missing or blank, trims content, and caps UTF-8 bytes cleanly", () => {
+		const agentDir = makeTempDir("omp-bridge-prompt-append-");
+		expect(PROMPT_APPEND_FILENAME).toBe("prompt-append.md");
+		expect(promptAppendPath(agentDir)).toBe(path.join(agentDir, "antigravity-bridge", "prompt-append.md"));
+		expect(readPromptAppend(agentDir)).toBeUndefined();
+
+		const filePath = promptAppendPath(agentDir);
+		fs.mkdirSync(path.dirname(filePath), { recursive: true });
+		fs.writeFileSync(filePath, "   \n\t  ");
+		expect(readPromptAppend(agentDir)).toBeUndefined();
+
+		fs.writeFileSync(filePath, "\uFEFF  Always verify tests.  \n");
+		expect(readPromptAppend(agentDir)).toBe("Always verify tests.");
+
+		fs.writeFileSync(filePath, "你好世界abcdef");
+		const capped = readPromptAppend(agentDir, 7);
+		expect(capped).toBe("你好");
+		expect(Buffer.byteLength(capped ?? "", "utf8")).toBeLessThanOrEqual(7);
+	});
+});
+
+describe("util/daily-log", () => {
+	test("filters levels by default, redacts secrets, and prunes expired daily files", async () => {
+		const agentDir = makeTempDir("omp-bridge-daily-log-");
+		const logsDir = defaultLogsDir(agentDir);
+		expect(logsDir).toBe(path.join(agentDir, "antigravity-bridge", "logs"));
+		fs.mkdirSync(logsDir, { recursive: true });
+		fs.writeFileSync(path.join(logsDir, "2026-11-20.ndjson"), '{"old":true}\n');
+		fs.writeFileSync(path.join(logsDir, "2026-12-10.ndjson"), '{"recent":true}\n');
+		fs.writeFileSync(path.join(logsDir, "keep-me.ndjson"), '{"other":true}\n');
+
+		const fixedNow = (): Date => new Date(2026, 11, 14, 12, 0, 0);
+		const logger = createDailyLogger({ dir: logsDir, retentionDays: 14, debug: false, now: fixedNow });
+		expect(logger.todayPath()).toBe(path.join(logsDir, "2026-12-14.ndjson"));
+
+		logger.log("routine.debug", { ok: true }, "debug");
+		logger.log("routine.info", { ok: true }, "info");
+		logger.log("routine.warn", { note: "minor" }, "warn");
+		logger.log("turn.timeout", { detail: "AIzaSyAbCdEfGhIjKlMnOpQrStUv", headers: [{ name: "Authorization", value: "secret" }] }, "warn");
+		logger.log("turn.error", { token: "top-secret", err: new Error("Authorization: Bearer supersecretvalue") }, "error");
+		await logger.flush();
+
+		expect(fs.existsSync(path.join(logsDir, "2026-11-20.ndjson"))).toBe(false);
+		expect(fs.existsSync(path.join(logsDir, "2026-12-10.ndjson"))).toBe(true);
+		expect(fs.existsSync(path.join(logsDir, "keep-me.ndjson"))).toBe(true);
+
+		const lines = fs.readFileSync(logger.todayPath(), "utf8").trim().split("\n");
+		expect(lines).toHaveLength(2);
+		const first = JSON.parse(lines[0]!) as { event: string; level: string; data: Record<string, unknown> };
+		const second = JSON.parse(lines[1]!) as { event: string; level: string; data: { token: string; err: { message: string } } };
+		expect(first.event).toBe("turn.timeout");
+		expect(first.level).toBe("warn");
+		expect(first.data.detail).toBe("<redacted>");
+		expect(first.data.headers).toBe("[redacted]");
+		expect(second.event).toBe("turn.error");
+		expect(second.data.token).toBe("[redacted]");
+		expect(second.data.err.message).not.toContain("supersecretvalue");
+	});
+
+	test("writes all levels when debug is enabled", async () => {
+		const logsDir = path.join(makeTempDir("omp-bridge-daily-debug-"), "logs");
+		const fixedNow = (): Date => new Date(2026, 11, 14, 12, 0, 0);
+		const logger = createDailyLogger({ dir: logsDir, debug: true, now: fixedNow });
+		logger.log("evt.debug", { a: 1 }, "debug");
+		logger.log("evt.info", { b: 2 }, "info");
+		logger.log("evt.warn", { c: 3 }, "warn");
+		logger.log("evt.error", { d: 4 }, "error");
+		await logger.flush();
+		const lines = fs.readFileSync(logger.todayPath(), "utf8").trim().split("\n");
+		expect(lines).toHaveLength(4);
+	});
+});
+
+describe("util/agy-setup", () => {
+	test("detects auth metadata, formats messages, and builds platform install commands", () => {
+		const home = makeTempDir("omp-bridge-auth-meta-");
+		expect(hasAntigravityAuthMetadata(home, { env: {}, platform: "linux" })).toBe(false);
+		fs.mkdirSync(path.join(home, ".gemini"), { recursive: true });
+		fs.writeFileSync(path.join(home, ".gemini", "oauth_creds.json"), "{}");
+		expect(hasAntigravityAuthMetadata(home, { env: {}, platform: "linux" })).toBe(true);
+
+		expect(agyMissingMessage()).toContain("Antigravity CLI (agy) is not installed");
+		expect(agyMissingMessage("/custom/agy")).toContain("/custom/agy");
+		expect(agyUpdateMessage("1.4.0", "1.5.3")).toContain("1.4.0");
+		expect(agyUpdateMessage("1.4.0", "1.5.3")).toContain("1.5.3");
+
+		expect(agyInstallCommand("darwin").command).toBe("bash");
+		expect(agyInstallCommand("darwin").args[1]).toContain("https://antigravity.google/cli/install.sh");
+		expect(agyInstallCommand("win32").command).toBe("powershell.exe");
+	});
+
+	test("runAgyOfficialInstaller handles success, exit failure, and verify failure", async () => {
+		const ok = await runAgyOfficialInstaller({
+			platform: "darwin",
+			run: async () => ({ code: 0, output: "installed" }),
+			verify: async () => true,
+		});
+		expect(ok).toEqual({ ok: true, output: "installed" });
+
+		const failed = await runAgyOfficialInstaller({
+			platform: "darwin",
+			run: async () => ({ code: 1, output: "curl failed" }),
+			verify: async () => true,
+		});
+		expect(failed).toEqual({ ok: false, error: "curl failed" });
+
+		const unverified = await runAgyOfficialInstaller({
+			platform: "darwin",
+			run: async () => ({ code: 0, output: "already installed at /opt/agy" }),
+			verify: async () => false,
+		});
+		expect(unverified.ok).toBe(false);
+		if (!unverified.ok) {
+			expect(unverified.error).toContain("already installed at /opt/agy");
+		}
+	});
+
+	test("createAgySetupChecker handles headless missing, interactive install with lock, outdated version, and auth hint once per process", async () => {
+		const logs: { event: string; level?: string }[] = [];
+		const headlessCheck = createAgySetupChecker({
+			hasUI: false,
+			checkInstalled: async () => false,
+			log: (event, _data, level) => logs.push({ event, level }),
+		});
+		const h1 = await headlessCheck();
+		const h2 = await headlessCheck();
+		expect(h1.status).toBe("missing_headless");
+		expect(h2).toEqual(h1);
+		expect(logs.filter((l) => l.event === "agy.setup.missing")).toHaveLength(1);
+
+		let lockUsed = false;
+		const statuses: (string | undefined)[] = [];
+		const notices: { message: string; level: string }[] = [];
+		const interactiveCheck = createAgySetupChecker({
+			hasUI: true,
+			ui: {
+				confirm: async () => true,
+				notify: (message, level) => notices.push({ message, level }),
+				setStatus: (_id, text) => statuses.push(text),
+			},
+			withLock: async (fn) => {
+				lockUsed = true;
+				return fn();
+			},
+			checkInstalled: async () => false,
+			runInstaller: async () => ({ ok: true, output: "done" }),
+		});
+		const installed = await interactiveCheck();
+		expect(installed.status).toBe("installed");
+		expect(lockUsed).toBe(true);
+		expect(statuses).toEqual(["Installing Antigravity CLI…", undefined]);
+		expect(notices[0]?.level).toBe("info");
+
+		const outdatedNotices: string[] = [];
+		const outdatedCheck = createAgySetupChecker({
+			hasUI: true,
+			ui: {
+				notify: (message) => outdatedNotices.push(message),
+			},
+			checkInstalled: async () => true,
+			checkVersion: async () => ({ status: "unsupported", version: "1.4.2", raw: "agy 1.4.2" }),
+		});
+		const outdated = await outdatedCheck();
+		expect(outdated.status).toBe("outdated");
+		expect(outdatedNotices[0]).toContain("1.4.2");
+
+		const authNotices: string[] = [];
+		const authHintCheck = createAgySetupChecker({
+			hasUI: true,
+			ui: {
+				notify: (message) => authNotices.push(message),
+			},
+			checkInstalled: async () => true,
+			checkVersion: async () => ({ status: "ok", version: "1.6.0", raw: "agy 1.6.0" }),
+			hasAuthMetadata: () => false,
+		});
+		const authHint = await authHintCheck();
+		expect(authHint.status).toBe("auth_hint");
+		expect(authNotices[0]).toContain("agy login");
 	});
 });

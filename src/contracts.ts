@@ -5,6 +5,7 @@ export type NativeStepsMode = "inline" | "cards";
 export type ApprovalGateMode = "auto" | "dedicated" | "off";
 export type ApprovalModeChoice = "inherit" | "ask" | "allow" | "deny";
 export type UsageEstimateMode = "estimate" | "off";
+export type HandoffMode = "digest" | "sync";
 export type ThinkingTier = "minimal" | "low" | "medium" | "high" | "xhigh";
 export type SessionKind = "main" | "sub";
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -16,8 +17,11 @@ export interface BridgeSettings {
 	readonly approvalsGateMode: ApprovalGateMode;
 	readonly approvalsMode: ApprovalModeChoice;
 	readonly digest: boolean;
+	readonly handoff: HandoffMode;
 	readonly systemPrompt: boolean;
 	readonly askTool: boolean;
+	readonly webTools: boolean;
+	readonly backgroundWatch: boolean;
 	readonly leanAgent: boolean;
 	readonly readOnly: boolean;
 	readonly turnTimeoutMin: number;
@@ -27,6 +31,11 @@ export interface BridgeSettings {
 	readonly defaultModel: string;
 	readonly defaultThinking: ThinkingTier;
 	readonly debug: boolean;
+}
+
+export interface NativeBackgroundInfo {
+	readonly conversationId: string;
+	readonly turnStartMs: number;
 }
 
 export type BridgeLogFn = (event: string, data?: Readonly<Record<string, unknown>>, level?: LogLevel) => void;

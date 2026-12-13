@@ -66,6 +66,7 @@ export interface StageAgyHomeOptions {
 	readonly prefix?: string;
 	readonly leanAgent?: LeanAgentSpec;
 	readonly onStageConfigDir?: (stagedHome: string) => void;
+	readonly onHomeStaged?: (stagedHome: string) => void;
 }
 
 export function stageAgyHome(opts: StageAgyHomeOptions = {}): string {
@@ -132,6 +133,7 @@ export function stageAgyHome(opts: StageAgyHomeOptions = {}): string {
 				geminiHome,
 			});
 		}
+		opts.onHomeStaged?.(staged);
 		return staged;
 	} catch (err) {
 		fs.rmSync(staged, { recursive: true, force: true });

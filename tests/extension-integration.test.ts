@@ -214,6 +214,7 @@ async function mountExtension(
 
 	await createAntigravityBridgeExtension({
 		models: FALLBACK_MODELS,
+		skipSetupCheck: true,
 		...overrides,
 	})(api);
 
@@ -239,6 +240,7 @@ interface ContextStubOptions {
 	readonly cwd: string;
 	readonly sessionId: string;
 	readonly kind?: "main" | "sub";
+	readonly model?: ExtensionContext["model"];
 	readonly notifications?: string[];
 	readonly statuses?: Map<string, string | undefined>;
 }
@@ -268,6 +270,7 @@ function makeExtensionContext(options: ContextStubOptions): ExtensionCommandCont
 			hasUI: true,
 			mode: "tui",
 			cwd: options.cwd,
+			model: options.model,
 			sessionManager: makeSessionManager(options.cwd, options.sessionId),
 			agent: {
 				kind: options.kind ?? "main",
@@ -566,6 +569,36 @@ describe("antigravity bridge extension integration", () => {
 		expect(notifications.at(-1)).toContain("bridge:     mcp");
 		expect(notifications.at(-1)).toContain("steps:      cards");
 
+		await agy("handoff sync", ctx);
+		expect(notifications.at(-1)).toContain("sync");
+
+		await agy("subagents", ctx);
+		expect(notifications.at(-1)).toBeDefined();
+
+		await agy("logs", ctx);
+		expect(notifications.at(-1)).toContain("Logs directory:");
+
+		await agy("tools hide custom_tool", ctx);
+		await agy("tools list", ctx);
+		expect(notifications.at(-1)).toContain("custom_tool");
+		await agy("tools reset", ctx);
+
 		await harness.emitSessionShutdown(ctx);
+	});
+
+	test("registers opt-in agy_web_search and agy_read_url tools when webTools is enabled", async () => {
+		const agentDir = makeTempDir("agy-ext-web-agent-");
+		const driver = new FakeTurnDriver();
+		const harness = await mountExtension({
+			agentDir,
+			driver,
+			skipBridgeServer: true,
+			initialSettings: {
+				webTools: true,
+			},
+		});
+
+		expect(harness.getTool("agy_web_search")).toBeDefined();
+		expect(harness.getTool("agy_read_url")).toBeDefined();
 	});
 });

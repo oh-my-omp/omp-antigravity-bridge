@@ -53,7 +53,8 @@ export interface AcpConnectionOptions {
 	readonly bin: string;
 	readonly binArgs?: readonly string[];
 	readonly isolateHome?: boolean | StageAgyHomeOptions;
-	readonly leanAgent?: LeanAgentSpec;
+	readonly onHomeStaged?: (stagedHome: string) => void;
+	readonly leanAgent?: LeanAgentSpec | (() => LeanAgentSpec | undefined);
 	readonly extraEnv?: Readonly<Record<string, string>>;
 	readonly log?: BridgeLogFn;
 	readonly onUpdate: (sessionId: string | null, update: unknown) => void;
@@ -170,6 +171,7 @@ export class AcpConnection {
 	#rpc: JsonRpcSession | undefined;
 	#stderrTail = "";
 	#stagedHome: string | undefined;
+	#leanAgent: LeanAgentSpec | undefined;
 	#usageSeen = false;
 	#exactUsageSeen = false;
 	#exited = false;
@@ -221,20 +223,31 @@ export class AcpConnection {
 	async start(): Promise<void> {
 		if (this.#child) return;
 		const args = [...(this.#opts.binArgs ?? [])];
-		if (this.#opts.leanAgent && !this.#opts.isolateHome) {
+		const leanAgent = typeof this.#opts.leanAgent === "function" ? this.#opts.leanAgent() : this.#opts.leanAgent;
+		this.#leanAgent = leanAgent;
+		if (leanAgent && !this.#opts.isolateHome) {
 			throw new Error("lean agent mode requires an isolated home (isolateHome)");
 		}
 		if (this.#opts.isolateHome) {
-			const stageOpts: StageAgyHomeOptions =
-				typeof this.#opts.isolateHome === "object"
-					? { ...this.#opts.isolateHome, ...(this.#opts.leanAgent ? { leanAgent: this.#opts.leanAgent } : {}) }
-					: this.#opts.leanAgent
-						? { leanAgent: this.#opts.leanAgent }
-						: {};
+			const baseStageOpts: StageAgyHomeOptions = typeof this.#opts.isolateHome === "object" ? this.#opts.isolateHome : {};
+			const baseOnHomeStaged = baseStageOpts.onHomeStaged;
+			const connOnHomeStaged = this.#opts.onHomeStaged;
+			const onHomeStaged =
+				baseOnHomeStaged || connOnHomeStaged
+					? (staged: string) => {
+							baseOnHomeStaged?.(staged);
+							connOnHomeStaged?.(staged);
+						}
+					: undefined;
+			const stageOpts: StageAgyHomeOptions = {
+				...baseStageOpts,
+				...(leanAgent ? { leanAgent } : {}),
+				...(onHomeStaged ? { onHomeStaged } : {}),
+			};
 			this.#stagedHome = stageAgyHome(stageOpts);
 			args.push("--gemini-dir", this.#stagedHome);
-			if (this.#opts.leanAgent && !args.includes("--agent")) {
-				args.push("--agent", this.#opts.leanAgent.name);
+			if (leanAgent && !args.includes("--agent")) {
+				args.push("--agent", leanAgent.name);
 			}
 		}
 
@@ -436,7 +449,7 @@ export class AcpConnection {
 	}
 
 	#sessionMeta(mcpServers: readonly AcpMcpServerConfig[]): Readonly<Record<string, unknown>> | undefined {
-		if (this.#opts.leanAgent || mcpServers.length === 0) return undefined;
+		if (this.#leanAgent || mcpServers.length === 0) return undefined;
 		const names = mcpServers.map((server) => server.name).filter(Boolean);
 		return names.length > 0 ? { antigravity: { eagerMcpServers: names } } : undefined;
 	}

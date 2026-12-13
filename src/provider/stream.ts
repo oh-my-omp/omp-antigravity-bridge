@@ -16,6 +16,7 @@ import type {
 	BridgeSettings,
 	BridgeStreamSimple,
 	DriverActivity,
+	NativeBackgroundInfo,
 	NativeDisplayEvent,
 	NativeStepsMode,
 	PromptImageBlock,
@@ -39,6 +40,7 @@ import {
 	type SysPromptPlan,
 	TOOLS_DISABLED_RESULT,
 } from "./digest.ts";
+import { SYNC_IMAGE_BUDGET_BYTES } from "./history-sync.ts";
 import { resolveModelAndEffort } from "./models.ts";
 import { makeSessionKey, type SessionStore, type StoredSessionBinding } from "./sessions.ts";
 
@@ -100,6 +102,9 @@ export interface AntigravityStreamDeps {
 	readonly catalogHasTool?: (name: string) => boolean;
 	readonly onNativeStep?: (event: NativeDisplayEvent, mode: NativeStepsMode) => string | undefined;
 	readonly onNativeEvent?: (event: NativeDisplayEvent) => void;
+	readonly onNativeBackground?: (info: NativeBackgroundInfo) => void;
+	readonly onSubagentActivity?: (activity: DriverActivity) => void;
+	readonly promptAppend?: () => string | undefined;
 	readonly gateUnavailable?: () => string | undefined;
 	readonly log?: BridgeLogFn;
 	readonly ownProvider?: string;
@@ -134,6 +139,10 @@ interface ActiveTurnSession {
 	readonly existing: StoredSessionBinding | undefined;
 	readonly sysPlan: SysPromptPlan;
 	readonly nativeSteps: NativeStepsMode;
+	readonly backgroundWatch: boolean;
+	readonly turnStartMs: number;
+	nativeBackgroundLaunched: boolean;
+	nativeBackgroundNotified: boolean;
 	nextCount: number;
 	nextBoundary: string | undefined;
 	settleSummaryId: string | undefined;
@@ -537,15 +546,54 @@ function buildSysFields(
 	};
 }
 
+function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNativeBackgroundLaunch(activity: DriverActivity): boolean {
+	if (activity.kind !== "tool_call" || activity.mcpServer) return false;
+	if (activity.status === "failed") return false;
+	const isCommandTool = activity.name === "run_command" || activity.name === "execute" || activity.name === "run_workflow";
+	if (!isCommandTool) return false;
+	const args = isPlainRecord(activity.rawInput) ? activity.rawInput : undefined;
+	if (args && (args.IsDaemon === true || args.isDaemon === true)) return false;
+	if (activity.output && /running as a background task/i.test(activity.output)) return true;
+	if (
+		(activity.name === "run_command" || activity.name === "execute") &&
+		args &&
+		(typeof args.WaitMsBeforeAsync === "number" || typeof args.waitMsBeforeAsync === "number")
+	) {
+		return true;
+	}
+	return false;
+}
+
+function dedupeImages(images: readonly PromptImageBlock[]): PromptImageBlock[] {
+	const seen = new Set<string>();
+	const out: PromptImageBlock[] = [];
+	for (const image of images) {
+		const key = `${image.mimeType}:${image.data}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push({ data: image.data, mimeType: image.mimeType });
+	}
+	return out;
+}
+
 export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): BridgeStreamSimple {
 	let activeTurn: ActiveTurnSession | null = null;
 	const sysCapWarned = new Set<string>();
+	const syncFallbackKeys = new Set<string>();
 
 	const readSettings = (): BridgeSettings => (typeof deps.settings === "function" ? deps.settings() : deps.settings);
 	const readEntries = (): readonly AgyModelEntry[] => (typeof deps.entries === "function" ? deps.entries() : deps.entries);
 
 	const deliverActivity = (session: ActiveTurnSession, activity: DriverActivity, replaying = false): void => {
 		if (!replaying) {
+			deps.onSubagentActivity?.(activity);
+			if (isNativeBackgroundLaunch(activity)) {
+				session.nativeBackgroundLaunched = true;
+			}
 			if (activity.kind === "usage") {
 				session.latestUsage = activity.usage;
 			}
@@ -897,9 +945,16 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 				: basePrompt;
 
 		const systemPromptText = deps.normalizeSystemPrompt ? deps.normalizeSystemPrompt(context) : defaultContextSystemPrompt(context);
+		const rawPromptAppend = deps.promptAppend?.();
+		const userAppend = typeof rawPromptAppend === "string" && rawPromptAppend.trim().length > 0 ? rawPromptAppend.trim() : undefined;
+
+		if (compactionHandoff || isCompactionResume) {
+			syncFallbackKeys.delete(key);
+		}
 
 		const hasCodemode = deps.catalogHasTool?.("codemode") ?? deps.hasActiveTool?.("codemode") ?? false;
 		const hasBash = deps.hasActiveTool?.("bash") ?? true;
+		const requestImages: PromptImageBlock[] = [...run.images, ...late.flatMap((item) => item.images ?? [])];
 
 		const pkg = planAcpPromptPackage({
 			context,
@@ -914,6 +969,9 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 			systemPromptText,
 			systemPromptEnabled: settings.systemPrompt,
 			digestEnabled: settings.digest,
+			handoff: settings.handoff,
+			syncFallbackActive: syncFallbackKeys.has(key),
+			requestImages,
 			compactionHandoff,
 			compactionResume: isCompactionResume,
 			isRetryResume,
@@ -926,11 +984,27 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 				hasCodemode,
 				hasBash,
 				lean: settings.leanAgent,
+				...(userAppend !== undefined ? { userAppend } : {}),
 			},
 			compactUserText: deps.compactUserText,
 			redact: deps.redact,
 			onOverBudget: (bytes) => {
 				deps.log?.("acp-message-over-budget", { bytes, budget: ACP_MESSAGE_BUDGET_BYTES }, "warn");
+			},
+			onSyncBudgetFallback: (info) => {
+				syncFallbackKeys.add(key);
+				deps.log?.(
+					"sync-budget-fallback",
+					{
+						key,
+						reason: info.reason,
+						textBytes: info.textBytes,
+						imageBytes: info.imageBytes,
+						textBudget: ACP_MESSAGE_BUDGET_BYTES,
+						imageBudget: SYNC_IMAGE_BUDGET_BYTES,
+					},
+					"warn",
+				);
 			},
 		});
 
@@ -946,14 +1020,15 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 			nextBoundary = existing?.digestBoundary;
 		}
 		let settleSummaryId = existing?.compactionFingerprint;
-		if (pkg.digestShipped) {
+		if (pkg.digestShipped || pkg.syncShipped) {
 			const compactionIdx = findLastCompactionIdx(context.messages);
 			const summaryMessage = compactionIdx >= 0 ? context.messages[compactionIdx] : undefined;
 			settleSummaryId = summaryMessage ? compactionFingerprint(summaryMessage) : undefined;
 		}
 
 		const resolved = resolveModelAndEffort(model.id, readEntries(), settings.defaultThinking, options?.reasoning);
-		const images: PromptImageBlock[] = [...run.images, ...late.flatMap((item) => item.images ?? [])];
+		const images: PromptImageBlock[] = pkg.syncImages?.length ? dedupeImages([...pkg.syncImages, ...requestImages]) : requestImages;
+		const turnStartMs = Date.now();
 
 		let sessionRef: ActiveTurnSession | undefined;
 		const earlyActivities: DriverActivity[] = [];
@@ -1001,6 +1076,10 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 			existing,
 			sysPlan: pkg.sysPlan,
 			nativeSteps: settings.nativeSteps,
+			backgroundWatch: settings.backgroundWatch,
+			turnStartMs,
+			nativeBackgroundLaunched: false,
+			nativeBackgroundNotified: false,
 			nextCount,
 			nextBoundary,
 			settleSummaryId,
@@ -1043,6 +1122,19 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 				session.unsubscribeParked?.();
 				session.unsubscribeParked = undefined;
 				if (activeTurn === session) activeTurn = null;
+				if (
+					session.backgroundWatch &&
+					session.nativeBackgroundLaunched &&
+					!session.nativeBackgroundNotified &&
+					outcome.status === "OK" &&
+					!outcome.aborted
+				) {
+					const conversationId = outcome.conversationId ?? session.handle.conversationId();
+					if (conversationId) {
+						session.nativeBackgroundNotified = true;
+						deps.onNativeBackground?.({ conversationId, turnStartMs: session.turnStartMs });
+					}
+				}
 				if (session.attached) {
 					session.attached.onOutcome(outcome);
 				}

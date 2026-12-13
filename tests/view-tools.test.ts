@@ -1,9 +1,19 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { SessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import type { CustomMessage, CustomMessagePayload, ExtensionContext, ExtensionTheme, MessageRenderer } from "@oh-my-pi/pi-coding-agent";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import type { BridgeSettings, DriverSnapshot, NativeDisplayEvent, PollRunData } from "../src/contracts.ts";
-import { type AskAntigravityDeps, type AskOneshotRequest, createAskAntigravityTool } from "../src/tools/ask-antigravity.ts";
+import {
+	type AskAntigravityDeps,
+	type AskBackgroundRequest,
+	type AskOneshotRequest,
+	createAskAntigravityTool,
+	DIGEST_MODE_INSTRUCTION,
+	PLAN_MODE_GUARD,
+} from "../src/tools/ask-antigravity.ts";
 import {
 	collectNativeFileOps,
 	emitNativeEventStep,
@@ -70,8 +80,11 @@ function defaultSettings(overrides: Partial<BridgeSettings> = {}): BridgeSetting
 		approvalsGateMode: "auto",
 		approvalsMode: "inherit",
 		digest: true,
+		handoff: "digest",
 		systemPrompt: true,
 		askTool: true,
+		webTools: false,
+		backgroundWatch: true,
 		leanAgent: false,
 		readOnly: false,
 		turnTimeoutMin: 15,
@@ -543,5 +556,232 @@ describe("src/tools/ask-antigravity.ts", () => {
 		expect(isNativeJsxNode(doneNode)).toBe(true);
 		expect(collectText(doneNode)).toContain("✓ AskAntigravity");
 		expect(collectText(doneNode)).toContain("All green");
+
+		const richCallNode = tool.renderCall?.(
+			{
+				prompt: "Audit changes",
+				mode: "plan",
+				effort: "high",
+				includeContext: true,
+				background: true,
+			},
+			{ expanded: false, isPartial: false },
+			dummyTheme,
+		) as JSXNode | undefined;
+		expect(isNativeJsxNode(richCallNode)).toBe(true);
+		const richCallText = collectText(richCallNode);
+		expect(richCallText).toContain("thinking=high");
+		expect(richCallText).toContain("mode=plan");
+		expect(richCallText).toContain("digest");
+		expect(richCallText).toContain("context=full");
+		expect(richCallText).toContain("bg");
+
+		const richResultNode = tool.renderResult?.(
+			{
+				content: [{ type: "text", text: "Background run bg-1 started." }],
+				details: {
+					model: "gemini-4-hydrogen",
+					thinking: "high",
+					mode: "plan",
+					digest: true,
+					includeContext: true,
+					background: true,
+					taskId: "bg-1",
+					cwd: "/repo",
+					status: "BACKGROUND",
+					durationMs: 120,
+				},
+			},
+			{ expanded: false, isPartial: false },
+			dummyTheme,
+		) as JSXNode | undefined;
+		expect(isNativeJsxNode(richResultNode)).toBe(true);
+		const richResultText = collectText(richResultNode);
+		expect(richResultText).toContain("mode=plan");
+		expect(richResultText).toContain("digest");
+		expect(richResultText).toContain("context=full");
+		expect(richResultText).toContain("bg");
+		expect(richResultText).toContain("task=bg-1");
+	});
+
+	test("supports effort alias and refuses conflicting thinking and effort", async () => {
+		const { tool, calls } = makeTool();
+
+		const okEffort = await tool.execute("tc-eff-1", { prompt: "Review", effort: "xhigh" }, undefined, undefined, makeCtx());
+		expect(okEffort.isError).toBeUndefined();
+		expect(calls[0]?.thinking).toBe("xhigh");
+
+		const okSame = await tool.execute("tc-eff-2", { prompt: "Review", thinking: "low", effort: "low" }, undefined, undefined, makeCtx());
+		expect(okSame.isError).toBeUndefined();
+		expect(calls[1]?.thinking).toBe("low");
+
+		const conflict = await tool.execute("tc-eff-3", { prompt: "Review", thinking: "high", effort: "low" }, undefined, undefined, makeCtx());
+		expect(conflict.isError).toBe(true);
+		expect(conflict.details?.status).toBe("REFUSED");
+		expect(calls).toHaveLength(2);
+	});
+
+	test("allows mode: plan in readOnly with review guardrails and refuses accept-edits", async () => {
+		const { tool, calls } = makeTool({
+			getSettings: () => defaultSettings({ readOnly: true }),
+		});
+
+		const refusedDefault = await tool.execute("tc-ro-1", { prompt: "Edit file" }, undefined, undefined, makeCtx());
+		expect(refusedDefault.isError).toBe(true);
+		expect(refusedDefault.details?.status).toBe("REFUSED");
+
+		const refusedExplicit = await tool.execute("tc-ro-2", { prompt: "Edit file", mode: "accept-edits" }, undefined, undefined, makeCtx());
+		expect(refusedExplicit.isError).toBe(true);
+		expect(refusedExplicit.details?.status).toBe("REFUSED");
+		expect(calls).toHaveLength(0);
+
+		const planRes = await tool.execute("tc-ro-3", { prompt: "Review auth flow", mode: "plan" }, undefined, undefined, makeCtx());
+		expect(planRes.isError).toBeUndefined();
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.mode).toBe("plan");
+		expect(calls[0]?.digest).toBe(true);
+		expect(calls[0]?.prompt).toContain(PLAN_MODE_GUARD);
+		expect(calls[0]?.prompt).toContain(DIGEST_MODE_INSTRUCTION);
+		expect(planRes.details?.mode).toBe("plan");
+		expect(planRes.details?.digest).toBe(true);
+	});
+
+	test("honors explicit digest overrides for plan and accept-edits modes", async () => {
+		const { tool, calls } = makeTool();
+
+		await tool.execute("tc-dig-1", { prompt: "Plan without digest", mode: "plan", digest: false }, undefined, undefined, makeCtx());
+		expect(calls[0]?.digest).toBe(false);
+		expect(calls[0]?.prompt).not.toContain(DIGEST_MODE_INSTRUCTION);
+		expect(calls[0]?.prompt).toContain(PLAN_MODE_GUARD);
+
+		await tool.execute("tc-dig-2", { prompt: "Edit with digest", mode: "accept-edits", digest: true }, undefined, undefined, makeCtx());
+		expect(calls[1]?.digest).toBe(true);
+		expect(calls[1]?.prompt).toContain(DIGEST_MODE_INSTRUCTION);
+		expect(calls[1]?.prompt).not.toContain(PLAN_MODE_GUARD);
+	});
+
+	test("includeContext exports markdown to temp file, points agy at it, and cleans up in finally", async () => {
+		const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ask-ctx-test-"));
+		let observedPath: string | undefined;
+		let observedContent = "";
+
+		try {
+			const { tool } = makeTool({
+				contextDir: tmpDir,
+				exportContextMarkdown: () => "# Session Context\nUser asked to review auth.",
+				runOneshotTurn: async (req) => {
+					const match = req.prompt.match(/is at: ([^\n]+)/);
+					observedPath = match?.[1]?.trim();
+					if (observedPath && existsSync(observedPath)) {
+						observedContent = readFileSync(observedPath, "utf8");
+					}
+					return { text: "Reviewed.", outcome: { status: "OK", conversationId: "conv-ctx-1" } };
+				},
+			});
+
+			const res = await tool.execute("tc-ctx-1", { prompt: "Check context", includeContext: true }, undefined, undefined, makeCtx());
+			expect(res.isError).toBeUndefined();
+			expect(res.details?.includeContext).toBe(true);
+			expect(observedPath).toBeDefined();
+			expect(observedContent).toContain("User asked to review auth.");
+			expect(observedPath ? existsSync(observedPath) : true).toBe(false);
+
+			let failedPath: string | undefined;
+			const { tool: failingTool } = makeTool({
+				contextDir: tmpDir,
+				exportContextMarkdown: () => "# Fail Context",
+				runOneshotTurn: async (req) => {
+					const match = req.prompt.match(/is at: ([^\n]+)/);
+					failedPath = match?.[1]?.trim();
+					throw new Error("boom");
+				},
+			});
+
+			const failRes = await failingTool.execute(
+				"tc-ctx-2",
+				{ prompt: "Check cleanup on error", includeContext: true },
+				undefined,
+				undefined,
+				makeCtx(),
+			);
+			expect(failRes.isError).toBe(true);
+			expect(failedPath).toBeDefined();
+			expect(failedPath ? existsSync(failedPath) : true).toBe(false);
+		} finally {
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test("background mode uses injected startBackgroundTurn, supports detached fallback, and refuses print mode", async () => {
+		const bgRequests: AskBackgroundRequest[] = [];
+		const { tool, calls } = makeTool({
+			startBackgroundTurn: async (req) => {
+				bgRequests.push(req);
+				return { taskId: "task-42", conversationId: "conv-bg-42", status: "running" };
+			},
+		});
+
+		const res = await tool.execute(
+			"tc-bg-1",
+			{ prompt: "Run long audit", mode: "plan", background: true },
+			undefined,
+			undefined,
+			makeCtx(),
+		);
+		expect(res.isError).toBeUndefined();
+		expect(calls).toHaveLength(0);
+		expect(bgRequests).toHaveLength(1);
+		expect(bgRequests[0]?.mode).toBe("plan");
+		expect(res.details?.status).toBe("BACKGROUND");
+		expect(res.details?.background).toBe(true);
+		expect(res.details?.taskId).toBe("task-42");
+		expect(res.details?.conversationId).toBe("conv-bg-42");
+		const first = res.content[0];
+		expect(first?.type === "text" && first.text).toContain("task-42");
+		expect(first?.type === "text" && first.text).toContain("conv-bg-42");
+
+		const printCtx = { cwd: process.cwd(), model: { provider: "anthropic" }, mode: "print" } as ExtensionContext;
+		const refusedPrint = await tool.execute("tc-bg-print", { prompt: "Run", background: true }, undefined, undefined, printCtx);
+		expect(refusedPrint.isError).toBe(true);
+		expect(refusedPrint.details?.status).toBe("REFUSED");
+
+		const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ask-bg-ctx-"));
+		let resolveBg!: () => void;
+		const bgGate = new Promise<void>((resolve) => {
+			resolveBg = resolve;
+		});
+		let detachedPath: string | undefined;
+
+		try {
+			const { tool: detachedTool } = makeTool({
+				contextDir: tmpDir,
+				exportContextMarkdown: () => "# Detached context",
+				runOneshotTurn: async (req) => {
+					const match = req.prompt.match(/is at: ([^\n]+)/);
+					detachedPath = match?.[1]?.trim();
+					await bgGate;
+					return { text: "Done", outcome: { status: "OK", conversationId: "conv-det" } };
+				},
+			});
+
+			const detRes = await detachedTool.execute(
+				"tc-bg-det",
+				{ prompt: "Detached work", includeContext: true, background: true },
+				undefined,
+				undefined,
+				makeCtx(),
+			);
+			expect(detRes.isError).toBeUndefined();
+			expect(detRes.details?.status).toBe("BACKGROUND");
+			expect(detRes.details?.taskId).toMatch(/^agy-bg-/);
+			expect(detachedPath).toBeDefined();
+			expect(detachedPath ? existsSync(detachedPath) : false).toBe(true);
+
+			resolveBg();
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(detachedPath ? existsSync(detachedPath) : true).toBe(false);
+		} finally {
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });

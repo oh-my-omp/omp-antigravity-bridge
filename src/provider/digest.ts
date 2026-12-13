@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Context, Message, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import type { BridgeToolsMode, PromptImageBlock, PromptResourceBlock } from "../contracts.ts";
+import type { BridgeToolsMode, HandoffMode, PromptImageBlock, PromptResourceBlock } from "../contracts.ts";
+import { buildSyncHistoryResource, buildSyncTranscript, packPromptFrame } from "./history-sync.ts";
 
 export const ACP_MESSAGE_BUDGET_BYTES = 96_000;
 export const ACP_DIGEST_DEFAULT_MAX_CHARS = 24_000;
@@ -132,6 +133,12 @@ export interface PromptBuildOptions {
 	readonly userAppend?: string;
 }
 
+export interface SyncBudgetFallbackInfo {
+	readonly reason: "text-budget" | "image-budget";
+	readonly textBytes: number;
+	readonly imageBytes: number;
+}
+
 export interface AcpPromptPackageInput {
 	readonly context: Context;
 	readonly options?: SimpleStreamOptions;
@@ -145,6 +152,9 @@ export interface AcpPromptPackageInput {
 	readonly systemPromptText?: string;
 	readonly systemPromptEnabled: boolean;
 	readonly digestEnabled: boolean;
+	readonly handoff?: HandoffMode;
+	readonly syncFallbackActive?: boolean;
+	readonly requestImages?: readonly PromptImageBlock[];
 	readonly compactionHandoff: boolean;
 	readonly compactionResume: boolean;
 	readonly isRetryResume: boolean;
@@ -157,6 +167,7 @@ export interface AcpPromptPackageInput {
 	readonly compactUserText?: (text: string) => string;
 	readonly redact?: (text: string) => string;
 	readonly onOverBudget?: (bytes: number) => void;
+	readonly onSyncBudgetFallback?: (info: SyncBudgetFallbackInfo) => void;
 }
 
 export interface AcpPromptPackage {
@@ -166,6 +177,9 @@ export interface AcpPromptPackage {
 	readonly digestResult?: DigestResult;
 	readonly digestShipped: boolean;
 	readonly digestDropped: boolean;
+	readonly syncShipped?: boolean;
+	readonly syncImages?: readonly PromptImageBlock[];
+	readonly syncFallbackTriggered?: boolean;
 	readonly overBudgetBytes?: number;
 }
 
@@ -675,8 +689,8 @@ export function defaultContextSystemPrompt(context: Context): string | undefined
 
 export function planAcpPromptPackage(input: AcpPromptPackageInput): AcpPromptPackage {
 	const rawSys = input.systemPromptText;
-	const userAppend = input.promptBuildOptions?.lean ? undefined : input.promptBuildOptions?.userAppend;
-	const effectiveSysForHash = rawSys !== undefined && userAppend ? `${rawSys}\n\n${userAppend}` : rawSys;
+	const userAppend = input.promptBuildOptions?.userAppend;
+	const effectiveSysForHash = rawSys !== undefined && userAppend ? `${rawSys}\n\n${userAppend}` : (rawSys ?? userAppend);
 
 	const effectiveSysEnabled = input.systemPromptEnabled || (input.isEphemeral && (input.context.tools?.length ?? 0) === 0);
 
@@ -690,11 +704,13 @@ export function planAcpPromptPackage(input: AcpPromptPackageInput): AcpPromptPac
 		plain,
 	});
 
-	const shippedSys = sysPlan.ship === "fresh" || sysPlan.ship === "update" ? rawSys : undefined;
+	const shipSys = sysPlan.ship === "fresh" || sysPlan.ship === "update";
+	const shippedSys = shipSys ? (rawSys ?? "") : undefined;
 	const deliveredPrompt = input.toolsDisabled && input.prompt ? `${input.prompt}\n\n${TOOLS_DISABLED_NOTE}` : input.prompt;
 
 	const promptText = buildFullPrompt(shippedSys, "", deliveredPrompt, {
 		...input.promptBuildOptions,
+		userAppend: shipSys ? userAppend : undefined,
 		sendEmptySystemPrompt: shippedSys === "",
 		sysPromptUpdate: sysPlan.ship === "update",
 	});
@@ -705,10 +721,67 @@ export function planAcpPromptPackage(input: AcpPromptPackageInput): AcpPromptPac
 		input.onOverBudget?.(overBudgetBytes);
 	}
 
+	let syncFallbackTriggered = false;
+	const syncWanted = input.handoff === "sync" && !input.syncFallbackActive && !input.isRetryResume && !input.isLateBoundDelivery;
+
+	if (syncWanted) {
+		const syncStart = input.bound ? input.watermark : 0;
+		const syncEnd = input.compactionResume ? input.context.messages.length : input.runStart;
+		const sync = buildSyncTranscript(input.context.messages, {
+			start: syncStart,
+			end: syncEnd,
+			compactUserText: input.compactUserText,
+			redact: input.redact,
+		});
+		if (sync.entryCount === 0) {
+			return {
+				prompt: promptText,
+				resources: [],
+				sysPlan,
+				digestShipped: false,
+				digestDropped: false,
+				syncShipped: false,
+				...(overBudgetBytes !== undefined ? { overBudgetBytes } : {}),
+			};
+		}
+		const totalTextBytes = acpMessageBytes(promptText, sync.text);
+		if (totalTextBytes > ACP_MESSAGE_BUDGET_BYTES) {
+			syncFallbackTriggered = true;
+			input.onSyncBudgetFallback?.({ reason: "text-budget", textBytes: totalTextBytes, imageBytes: 0 });
+		} else {
+			const allImages: PromptImageBlock[] = [...sync.images, ...(input.requestImages ?? [])];
+			const packed = packPromptFrame(allImages, totalTextBytes);
+			if (packed.overflow) {
+				syncFallbackTriggered = true;
+				input.onSyncBudgetFallback?.({
+					reason: "image-budget",
+					textBytes: totalTextBytes,
+					imageBytes: Math.max(0, packed.totalBytes - totalTextBytes),
+				});
+			} else {
+				return {
+					prompt: promptText,
+					resources: [buildSyncHistoryResource(sync.text)],
+					sysPlan,
+					digestShipped: false,
+					digestDropped: false,
+					syncShipped: true,
+					syncImages: sync.images,
+					...(overBudgetBytes !== undefined ? { overBudgetBytes } : {}),
+				};
+			}
+		}
+	}
+
 	const uncapped = isHandoffUncappedCall(input.context, input.options);
 	const digestCap = uncapped ? ACP_DIGEST_UNCAPPED : (input.digestMaxChars ?? ACP_DIGEST_DEFAULT_MAX_CHARS);
 	const digestWanted =
-		(input.digestEnabled || input.compactionHandoff || input.compactionResume || uncapped) &&
+		(input.digestEnabled ||
+			input.compactionHandoff ||
+			input.compactionResume ||
+			uncapped ||
+			syncFallbackTriggered ||
+			input.syncFallbackActive === true) &&
 		!input.isRetryResume &&
 		!input.isLateBoundDelivery;
 
@@ -720,6 +793,7 @@ export function planAcpPromptPackage(input: AcpPromptPackageInput): AcpPromptPac
 			sysPlan,
 			digestShipped: false,
 			digestDropped: false,
+			...(syncFallbackTriggered ? { syncFallbackTriggered: true } : {}),
 			...(overBudgetBytes !== undefined ? { overBudgetBytes } : {}),
 		};
 	}
@@ -742,6 +816,7 @@ export function planAcpPromptPackage(input: AcpPromptPackageInput): AcpPromptPac
 			...(digestResult ? { digestResult } : {}),
 			digestShipped: false,
 			digestDropped: false,
+			...(syncFallbackTriggered ? { syncFallbackTriggered: true } : {}),
 			...(overBudgetBytes !== undefined ? { overBudgetBytes } : {}),
 		};
 	}
@@ -754,6 +829,7 @@ export function planAcpPromptPackage(input: AcpPromptPackageInput): AcpPromptPac
 			digestResult,
 			digestShipped: false,
 			digestDropped: true,
+			...(syncFallbackTriggered ? { syncFallbackTriggered: true } : {}),
 			...(overBudgetBytes !== undefined ? { overBudgetBytes } : {}),
 		};
 	}
@@ -767,6 +843,7 @@ export function planAcpPromptPackage(input: AcpPromptPackageInput): AcpPromptPac
 		digestResult,
 		digestShipped: true,
 		digestDropped: false,
+		...(syncFallbackTriggered ? { syncFallbackTriggered: true } : {}),
 		...(overBudgetBytes !== undefined ? { overBudgetBytes } : {}),
 	};
 }
