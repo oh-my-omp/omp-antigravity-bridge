@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { z } from "@oh-my-pi/omptype/zod";
 
 export const AGY_SIM_VERSION = "1.6.0";
@@ -11,6 +13,12 @@ export const AGY_SIM_QUOTA_GROUP = "Gemini 4 models";
 export const AGY_SIM_QUOTA_BUCKET = "Daily requests";
 export const AGY_SIM_QUOTA_REMAINING = 0.75;
 export const AGY_SIM_SOURCE = "agy-sim";
+
+const BRIDGE_SERVER_RE = /^pi-bridge(?:-\d+)?$/;
+const POLL_TOOL = "bridge_poll_result";
+const ESCALATED_RE = /Call bridge_poll_result with callId "([^"]+)"/;
+const POLL_AGAIN = `Call ${POLL_TOOL} again now`;
+const MCP_CALL_TIMEOUT_MS = 150_000;
 
 const MODEL_LINES = [
 	"gemini-4-hydrogen-low      Gemini 4 Hydrogen (low)",
@@ -37,6 +45,7 @@ const stepSchema = z.union([
 		holdMs: z.number(),
 	}),
 	z.object({ kind: z.literal("gated"), name: z.string(), toolKind: z.string(), input: toolInputSchema, output: z.string() }),
+	z.object({ kind: z.literal("bridge"), tool: z.string(), args: toolInputSchema }),
 ]);
 export type AgySimStep = z.infer<typeof stepSchema>;
 
@@ -81,6 +90,15 @@ export const agySimObservationSchema = z.union([
 		decision: hookDecisionSchema,
 		reason: z.string(),
 	}),
+	z.object({
+		source: z.literal(AGY_SIM_SOURCE),
+		event: z.literal("bridge"),
+		tool: z.string(),
+		via: z.enum(["direct", "bridge_call_tool"]),
+		callId: z.string(),
+		polls: z.number(),
+		result: z.string(),
+	}),
 ]);
 export type AgySimObservation = z.infer<typeof agySimObservationSchema>;
 type ObservationBody = AgySimObservation extends infer O ? (O extends AgySimObservation ? Omit<O, "source"> : never) : never;
@@ -90,11 +108,15 @@ const rpcFrameSchema = z.object({ id: rpcIdSchema.optional(), method: z.string()
 type RpcId = z.infer<typeof rpcIdSchema>;
 
 const textBlockSchema = z.object({ type: z.literal("text"), text: z.string() });
-const sessionNewSchema = z.object({
-	cwd: z.string(),
-	mcpServers: z.array(z.object({ name: z.string() })),
+const mcpServerSchema = z.object({
+	name: z.string(),
+	url: z.string().optional(),
+	headers: z.array(z.object({ name: z.string(), value: z.string() })).optional(),
 });
-const sessionLoadSchema = z.object({ sessionId: z.string(), cwd: z.string() });
+type McpServer = z.infer<typeof mcpServerSchema>;
+const sessionNewSchema = z.object({ cwd: z.string(), mcpServers: z.array(mcpServerSchema) });
+const mcpResultSchema = z.object({ content: z.array(z.object({ type: z.string(), text: z.string().optional() })) });
+const sessionLoadSchema = z.object({ sessionId: z.string(), cwd: z.string(), mcpServers: z.array(mcpServerSchema).optional() });
 const setConfigSchema = z.object({ sessionId: z.string(), configId: z.string(), value: z.string() });
 const promptSchema = z.object({ sessionId: z.string(), prompt: z.array(z.unknown()) });
 const sessionRefSchema = z.object({ sessionId: z.string() });
@@ -111,6 +133,7 @@ type ToolUpdate =
 	| {
 			readonly sessionUpdate: "tool_call";
 			readonly toolCallId: string;
+			readonly name?: string;
 			readonly title: string;
 			readonly kind: string;
 			readonly status: "in_progress";
@@ -139,7 +162,7 @@ type Usage = { readonly inputTokens: number; readonly outputTokens: number; read
 
 type HookVerdict = { readonly decision: AgySimHookDecision; readonly reason: string };
 
-type SimSession = { readonly cwd: string };
+type SimSession = { readonly cwd: string; readonly mcpServers: readonly McpServer[] };
 
 type ActivePrompt = { readonly sessionId: string; readonly abort: AbortController };
 
@@ -318,6 +341,77 @@ async function runAcp(argv: readonly string[]): Promise<number> {
 		});
 	};
 
+	const callMcpTool = async (
+		sessionId: string,
+		client: Client,
+		server: string,
+		tool: string,
+		args: Readonly<Record<string, unknown>>,
+		signal: AbortSignal,
+	): Promise<string> => {
+		toolSeq += 1;
+		const toolCallId = `sim-call-${toolSeq}`;
+		const name = `mcp_${server}_${tool}`;
+		update(sessionId, {
+			sessionUpdate: "tool_call",
+			toolCallId,
+			name,
+			title: `Running ${name}`,
+			kind: "other",
+			status: "in_progress",
+			rawInput: args,
+		});
+		const result = await client.callTool({ name: tool, arguments: { ...args } }, undefined, { timeout: MCP_CALL_TIMEOUT_MS, signal });
+		const text = mcpResultSchema
+			.parse(result)
+			.content.flatMap((item) => (item.text === undefined ? [] : [item.text]))
+			.join("\n");
+		update(sessionId, {
+			sessionUpdate: "tool_call_update",
+			toolCallId,
+			status: "completed",
+			content: [{ type: "content", content: { type: "text", text } }],
+		});
+		return text;
+	};
+
+	const runBridgeCall = async (
+		sessionId: string,
+		step: { readonly tool: string; readonly args: Readonly<Record<string, unknown>> },
+		signal: AbortSignal,
+	): Promise<void> => {
+		const server = sessions.get(sessionId)?.mcpServers.find((entry) => BRIDGE_SERVER_RE.test(entry.name) && entry.url !== undefined);
+		if (server?.url === undefined) throw new Error("the session has no pi-bridge MCP server");
+		const headers = Object.fromEntries((server.headers ?? []).map((header) => [header.name, header.value]));
+		const client = new Client({ name: "agy-sim", version: AGY_SIM_VERSION });
+		await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }));
+		try {
+			const listed = (await client.listTools()).tools.map((tool) => tool.name);
+			const direct = listed.includes(step.tool);
+			let text = direct
+				? await callMcpTool(sessionId, client, server.name, step.tool, step.args, signal)
+				: await callMcpTool(
+						sessionId,
+						client,
+						server.name,
+						"bridge_call_tool",
+						{ name: step.tool, arguments_json: JSON.stringify(step.args) },
+						signal,
+					);
+			const callId = ESCALATED_RE.exec(text)?.[1] ?? "";
+			let polls = 0;
+			if (callId !== "") {
+				do {
+					polls += 1;
+					text = await callMcpTool(sessionId, client, server.name, POLL_TOOL, { callId }, signal);
+				} while (!signal.aborted && text.includes(POLL_AGAIN));
+			}
+			await observe({ event: "bridge", tool: step.tool, via: direct ? "direct" : "bridge_call_tool", callId, polls, result: text });
+		} finally {
+			await client.close();
+		}
+	};
+
 	const runTurn = async (id: RpcId, sessionId: string, text: string, prompt: ActivePrompt): Promise<void> => {
 		const session = sessions.get(sessionId);
 		const cwd = session?.cwd ?? process.cwd();
@@ -325,6 +419,24 @@ async function runAcp(argv: readonly string[]): Promise<number> {
 		await observe({ event: "prompt", sessionId, text, geminiDir: geminiDir ?? "", matched: turn?.match ?? "(unscripted)" });
 		const signal = prompt.abort.signal;
 		const steps: readonly AgySimStep[] = turn?.steps ?? [{ kind: "text", text: "agy-sim has no scripted turn for this prompt." }];
+		let usage: Usage | undefined;
+		try {
+			usage = await runSteps(sessionId, cwd, steps, signal);
+		} catch (err) {
+			if (active === prompt) active = undefined;
+			fail(id, -32603, `agy-sim: ${err instanceof Error ? err.message : String(err)}`);
+			return;
+		}
+		if (active === prompt) active = undefined;
+		respond(id, { stopReason: signal.aborted ? "cancelled" : "end_turn", ...(usage ? { usage } : {}) });
+	};
+
+	const runSteps = async (
+		sessionId: string,
+		cwd: string,
+		steps: readonly AgySimStep[],
+		signal: AbortSignal,
+	): Promise<Usage | undefined> => {
 		let usage: Usage | undefined;
 		for (const step of steps) {
 			if (signal.aborted) break;
@@ -365,10 +477,12 @@ async function runAcp(argv: readonly string[]): Promise<number> {
 					await emitTool(sessionId, step, step.output, 0, signal);
 					break;
 				}
+				case "bridge":
+					await runBridgeCall(sessionId, step, signal);
+					break;
 			}
 		}
-		if (active === prompt) active = undefined;
-		respond(id, { stopReason: signal.aborted ? "cancelled" : "end_turn", ...(usage ? { usage } : {}) });
+		return usage;
 	};
 
 	const handleRequest = async (id: RpcId, method: string, params: unknown): Promise<void> => {
@@ -388,14 +502,14 @@ async function runAcp(argv: readonly string[]): Promise<number> {
 			case "session/new": {
 				const request = sessionNewSchema.parse(params);
 				const sessionId = `sim-${randomUUID()}`;
-				sessions.set(sessionId, { cwd: request.cwd });
+				sessions.set(sessionId, { cwd: request.cwd, mcpServers: request.mcpServers });
 				await observe({ event: "session", sessionId, cwd: request.cwd, mcpServers: request.mcpServers.map((server) => server.name) });
 				respond(id, { sessionId, configOptions: [] });
 				return;
 			}
 			case "session/load": {
 				const request = sessionLoadSchema.parse(params);
-				sessions.set(request.sessionId, { cwd: request.cwd });
+				sessions.set(request.sessionId, { cwd: request.cwd, mcpServers: request.mcpServers ?? [] });
 				respond(id, { configOptions: [] });
 				return;
 			}
