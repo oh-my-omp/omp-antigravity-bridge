@@ -1,0 +1,153 @@
+{
+	"name": "omp-antigravity-bridge",
+	"version": "0.1.0",
+	"description": "Native oh-my-omp Antigravity (agy ACP) model provider, MCP tool bridge, approval gate, and JSX UI.",
+	"type": "module",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/oh-my-omp/omp-antigravity-bridge.git"
+	},
+	"homepage": "https://github.com/oh-my-omp/omp-antigravity-bridge#readme",
+	"bugs": {
+		"url": "https://github.com/oh-my-omp/omp-antigravity-bridge/issues"
+	},
+	"private": true,
+	"keywords": [
+		"omp",
+		"omp-extension",
+		"antigravity",
+		"agy",
+		"acp",
+		"gemini",
+		"mcp"
+	],
+	"scripts": {
+		"typecheck": "tsc --noEmit",
+		"lint": "biome check .",
+		"check": "bun run lint && bun run typecheck",
+		"format": "biome check --write .",
+		"test": "bun test"
+	},
+	"files": [
+		"index.ts",
+		"src",
+		"omomp-shared",
+		"README.md",
+		"README.zh-CN.md",
+		"CHANGELOG.md"
+	],
+	"omp": {
+		"extensions": [
+			"./index.ts"
+		],
+		"settings": {
+			"binary": {
+				"type": "string",
+				"default": "",
+				"description": "Path to the agy binary; empty uses AGY_BIN or PATH lookup"
+			},
+			"bridgeTools": {
+				"type": "string",
+				"default": "all",
+				"description": "OMP tools exposed to agy via the MCP bridge: all, codemode, mcp, or none"
+			},
+			"nativeSteps": {
+				"type": "string",
+				"default": "inline",
+				"description": "How agy native ACP tool steps render: inline (in thinking stream) or cards (JSX cards)"
+			},
+			"approvalsGateMode": {
+				"type": "string",
+				"default": "auto",
+				"description": "Approval gate activation mode: auto, dedicated, or off"
+			},
+			"approvalsMode": {
+				"type": "string",
+				"default": "inherit",
+				"description": "Approval decision mode: inherit (follow OMP settings), ask, allow, or deny"
+			},
+			"digest": {
+				"type": "boolean",
+				"default": true,
+				"description": "Include self-gating context digest of OMP-side turns and summaries"
+			},
+			"systemPrompt": {
+				"type": "boolean",
+				"default": true,
+				"description": "Forward relevant OMP system prompt blocks (rules, skills, append prompt) to agy"
+			},
+			"askTool": {
+				"type": "boolean",
+				"default": true,
+				"description": "Register the AskAntigravity one-shot delegation tool"
+			},
+			"leanAgent": {
+				"type": "boolean",
+				"default": false,
+				"description": "Run ACP with the lean bridged agent prompt"
+			},
+			"readOnly": {
+				"type": "boolean",
+				"default": false,
+				"description": "Deny mutating agy native actions"
+			},
+			"turnTimeoutMin": {
+				"type": "number",
+				"default": 15,
+				"description": "Overall turn timeout in minutes (paused while parked on OMP tool calls)"
+			},
+			"inactivityTimeoutMin": {
+				"type": "number",
+				"default": 5,
+				"description": "Idle stall timeout in minutes (paused while parked on OMP tool calls)"
+			},
+			"acpSessionTimeoutMs": {
+				"type": "number",
+				"default": 30000,
+				"description": "Timeout in milliseconds for ACP session/new and session/load RPCs"
+			},
+			"acpUsageEstimate": {
+				"type": "string",
+				"default": "estimate",
+				"description": "Usage fallback when ACP omits exact counts: estimate or off"
+			},
+			"defaultModel": {
+				"type": "string",
+				"default": "gemini-4-hydrogen",
+				"description": "Default model for AskAntigravity"
+			},
+			"defaultThinking": {
+				"type": "string",
+				"default": "medium",
+				"description": "Default thinking effort for AskAntigravity: minimal, low, medium, high, or xhigh"
+			}
+		}
+	},
+	"omomp": {
+		"changelog": "CHANGELOG.md"
+	},
+	"dependencies": {
+		"@modelcontextprotocol/sdk": "latest",
+		"diff": "latest"
+	},
+	"peerDependencies": {
+		"@oh-my-pi/omptype": "*",
+		"@oh-my-pi/pi-agent-core": "*",
+		"@oh-my-pi/pi-ai": "*",
+		"@oh-my-pi/pi-coding-agent": "*",
+		"@oh-my-pi/pi-tui": "*",
+		"@oh-my-pi/pi-utils": "*"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "latest",
+		"@oh-my-pi/omptype": "latest",
+		"@oh-my-pi/pi-agent-core": "latest",
+		"@oh-my-pi/pi-ai": "latest",
+		"@oh-my-pi/pi-coding-agent": "latest",
+		"@oh-my-pi/pi-tui": "latest",
+		"@oh-my-pi/pi-utils": "latest",
+		"@types/bun": "latest",
+		"typescript": "latest"
+	}
+}
