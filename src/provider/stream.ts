@@ -636,6 +636,7 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 					...(activity.query !== undefined ? { query: activity.query } : {}),
 					...(activity.output !== undefined ? { output: activity.output } : {}),
 					...(activity.diff !== undefined ? { diff: activity.diff } : {}),
+					...(activity.callIdArgument !== undefined ? { callIdArgument: activity.callIdArgument } : {}),
 				};
 				if (deps.onNativeStep) {
 					const inlineTrace = deps.onNativeStep(event, session.nativeSteps);

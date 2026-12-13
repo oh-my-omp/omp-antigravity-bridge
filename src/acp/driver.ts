@@ -84,6 +84,7 @@ interface ActiveTurn {
 	closed: boolean;
 	readonly resolve: (outcome: TurnOutcome) => void;
 	readonly outcome: Promise<TurnOutcome>;
+	readonly handle: TurnHandle;
 	promptStarted: boolean;
 	sawResult: boolean;
 	aborted: boolean;
@@ -133,7 +134,7 @@ export class AcpDriver implements TurnDriver {
 
 	get activeHandle(): TurnHandle | null {
 		const turn = this.#active;
-		return turn && !turn.closed ? this.#makeHandle(turn) : null;
+		return turn && !turn.closed ? turn.handle : null;
 	}
 
 	run(request: TurnRequest): Promise<TurnHandle> {
@@ -212,7 +213,7 @@ export class AcpDriver implements TurnDriver {
 		void this.#executeTurn(turn).catch((err: unknown) => {
 			this.#failTurn(turn, `ACP turn failed: ${describeError(err)}`);
 		});
-		return Promise.resolve(this.#makeHandle(turn));
+		return Promise.resolve(turn.handle);
 	}
 
 	async #executeTurn(turn: ActiveTurn): Promise<void> {
@@ -464,16 +465,6 @@ export class AcpDriver implements TurnDriver {
 		turn.request.onActivity(activity);
 	}
 
-	#makeHandle(turn: ActiveTurn): TurnHandle {
-		return {
-			outcome: turn.outcome,
-			conversationId: () => turn.sessionId,
-			pauseTimeouts: () => this.#pauseTurn(turn),
-			resumeTimeouts: () => this.#resumeTurn(turn),
-			abort: (reason?: string) => this.#abortTurn(turn, reason),
-		};
-	}
-
 	#pauseTurn(turn: ActiveTurn): void {
 		if (turn.closed) return;
 		turn.parks += 1;
@@ -528,16 +519,20 @@ export class AcpDriver implements TurnDriver {
 	}
 
 	#createTurn(request: TurnRequest): ActiveTurn {
-		let resolve!: (outcome: TurnOutcome) => void;
-		const outcome = new Promise<TurnOutcome>((r) => {
-			resolve = r;
-		});
-		return {
+		const { promise: outcome, resolve } = Promise.withResolvers<TurnOutcome>();
+		const turn: ActiveTurn = {
 			request,
 			sessionId: request.conversationId,
 			closed: false,
 			resolve,
 			outcome,
+			handle: {
+				outcome,
+				conversationId: () => turn.sessionId,
+				pauseTimeouts: () => this.#pauseTurn(turn),
+				resumeTimeouts: () => this.#resumeTurn(turn),
+				abort: (reason?: string) => this.#abortTurn(turn, reason),
+			},
 			promptStarted: false,
 			sawResult: false,
 			aborted: false,
@@ -552,6 +547,7 @@ export class AcpDriver implements TurnDriver {
 			lastActivityKind: null,
 			activityCount: 0,
 		};
+		return turn;
 	}
 
 	#armOverall(turn: ActiveTurn): void {

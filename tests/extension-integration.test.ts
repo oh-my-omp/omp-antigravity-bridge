@@ -586,19 +586,42 @@ describe("antigravity bridge extension integration", () => {
 		await harness.emitSessionShutdown(ctx);
 	});
 
-	test("registers opt-in agy_web_search and agy_read_url tools when webTools is enabled", async () => {
-		const agentDir = makeTempDir("agy-ext-web-agent-");
-		const driver = new FakeTurnDriver();
-		const harness = await mountExtension({
-			agentDir,
-			driver,
-			skipBridgeServer: true,
-			initialSettings: {
-				webTools: true,
-			},
-		});
+	test("/agy quota names each bucket's reset once, from a real agy --print /usage run", async () => {
+		const agentDir = makeTempDir("agy-ext-quota-agent-");
+		const binDir = makeTempDir("agy-ext-quota-bin-");
+		const binary = path.join(binDir, "agy");
+		const sim = path.join(import.meta.dir, "sim", "agy-sim.ts");
+		fs.writeFileSync(binary, `#!/bin/sh\nexec '${process.execPath}' '${sim}' "$@"\n`, { mode: 0o755 });
+		const harness = await mountExtension({ agentDir, driver: new FakeTurnDriver(), skipBridgeServer: true, initialSettings: { binary } });
+		const notifications: string[] = [];
+		const ctx = makeExtensionContext({ cwd: makeTempDir("agy-ext-quota-cwd-"), sessionId: "sess-quota", notifications });
+		await harness.emitSessionStart(ctx);
 
-		expect(harness.getTool("agy_web_search")).toBeDefined();
-		expect(harness.getTool("agy_read_url")).toBeDefined();
+		await harness.commands.get("agy")?.("quota", ctx);
+		const report = notifications.at(-1) ?? "";
+		expect(report).toMatch(/75% Daily requests · resets \d\d:\d\d(?: on \d+ \w+)?$/m);
+		expect(report).not.toContain("resets resets");
+
+		await harness.emitSessionShutdown(ctx);
+	});
+
+	test("registers tools from the project's plugin settings, not only from env", async () => {
+		const agentDir = makeTempDir("agy-ext-web-agent-");
+		const projectDir = makeTempDir("agy-ext-web-project-");
+		fs.mkdirSync(path.join(projectDir, ".omp"));
+		fs.writeFileSync(
+			path.join(projectDir, ".omp", "plugin-overrides.json"),
+			JSON.stringify({ settings: { "omp-antigravity-bridge": { webTools: true, askTool: false } } }),
+		);
+		const previousCwd = process.cwd();
+		process.chdir(projectDir);
+		try {
+			const harness = await mountExtension({ agentDir, driver: new FakeTurnDriver(), skipBridgeServer: true });
+			expect(harness.getTool("agy_web_search")).toBeDefined();
+			expect(harness.getTool("agy_read_url")).toBeDefined();
+			expect(harness.getTool("AskAntigravity")).toBeUndefined();
+		} finally {
+			process.chdir(previousCwd);
+		}
 	});
 });

@@ -107,6 +107,7 @@ export type DriverActivity =
 			readonly query?: string;
 			readonly output?: string;
 			readonly diff?: string;
+			readonly callIdArgument?: string;
 			readonly rawInput?: unknown;
 	  }
 	| { readonly kind: "usage"; readonly usage: UsageCounters };
@@ -202,6 +203,7 @@ export interface NativeDisplayEvent {
 	readonly query?: string;
 	readonly output?: string;
 	readonly diff?: string;
+	readonly callIdArgument?: string;
 }
 
 export interface PollRunData {
