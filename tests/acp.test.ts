@@ -21,6 +21,7 @@ import {
 	MAX_FRAME_BYTES,
 	stripGluedNoise,
 } from "../src/acp/jsonrpc.ts";
+import { COMPACT_RETURN_SENTENCE, createLeanAgentSpec, LEAN_AGENT_NAME, leanAgentBody } from "../src/acp/lean-agent.ts";
 import type { DriverActivity, TurnRequest } from "../src/contracts.ts";
 
 const tempDirs: string[] = [];
@@ -875,5 +876,104 @@ describe("src/acp/connection.ts and src/acp/driver.ts", () => {
 		await authConn.start();
 		await expect(authConn.newSession(dir)).rejects.toBeInstanceOf(AcpAuthError);
 		authConn.kill();
+	});
+
+	test("leanAgentBody generates accurate prompts for direct, codemode-direct, codemode-mixed, and pair-only catalogs", () => {
+		expect(LEAN_AGENT_NAME).toBe("omp-bridge-lean");
+
+		const allMode = leanAgentBody({
+			tools: [
+				{ name: "read", description: "Read file" },
+				{ name: "bash", description: "Run bash" },
+				{ name: "codemode", description: "Custom codemode surface." },
+				{ name: "custom_ext", description: "Ext" },
+			],
+			codemodeDirect: false,
+		});
+		expect(allMode).toContain('ServerName "pi-bridge"');
+		expect(allMode).toContain("Direct OMP tools, call by ToolName with their arguments: read, bash.");
+		expect(allMode).toContain('ToolName "bridge_call_tool" with Arguments {"name":"codemode"');
+		expect(allMode).toContain("Custom codemode surface.");
+		expect(allMode).toContain(COMPACT_RETURN_SENTENCE);
+
+		const codemodeOnly = leanAgentBody({
+			tools: [{ name: "codemode" }],
+			codemodeDirect: true,
+		});
+		expect(codemodeOnly).not.toContain("Direct OMP tools");
+		expect(codemodeOnly).toContain('All OMP tool work runs through ToolName "codemode"');
+		expect(codemodeOnly).toContain("ALL_TOOLS lists every callable tool");
+		expect(codemodeOnly).toContain(COMPACT_RETURN_SENTENCE);
+
+		const pairOnly = leanAgentBody({ tools: [{ name: "custom_ext" }] });
+		expect(pairOnly).not.toContain("Direct OMP tools");
+		expect(pairOnly).not.toContain("codemode");
+		expect(pairOnly).toContain('ToolName "bridge_tool_info"');
+		expect(pairOnly).toContain('ToolName "bridge_poll_result"');
+	});
+
+	test("onHomeStaged and leanAgent plumb cleanly from AcpDriver through AcpConnection to stageAgyHome", async () => {
+		const dir = makeTempDir("acp-home-hook-");
+		const fakeHome = path.join(dir, "gemini-home");
+		const parentDir = path.join(dir, "staged-parent");
+		fs.mkdirSync(path.join(fakeHome, "config"), { recursive: true });
+		fs.writeFileSync(path.join(fakeHome, "config", "mcp_config.json"), JSON.stringify({ mcpServers: {} }));
+
+		const stagedOrder: string[] = [];
+		const staged = stageAgyHome({
+			geminiHome: fakeHome,
+			parentDir,
+			leanAgent: createLeanAgentSpec({ tools: [{ name: "read" }] }),
+			onHomeStaged: (homeDir) => {
+				stagedOrder.push(homeDir);
+				const agentMd = path.join(homeDir, "config", "agents", LEAN_AGENT_NAME, "agent.md");
+				expect(fs.existsSync(agentMd)).toBe(true);
+				fs.writeFileSync(path.join(homeDir, "config", "hooks.json"), JSON.stringify({ staged: true }));
+			},
+		});
+		expect(stagedOrder).toEqual([staged]);
+		expect(fs.existsSync(path.join(staged, "config", "hooks.json"))).toBe(true);
+		removeStagedAgyHome(staged);
+
+		expect(() =>
+			stageAgyHome({
+				geminiHome: fakeHome,
+				parentDir,
+				onHomeStaged: () => {
+					throw new Error("hook failed");
+				},
+			}),
+		).toThrow("hook failed");
+		expect(fs.readdirSync(parentDir)).toHaveLength(0);
+
+		const server = writeFakeAcpServer(dir);
+		const driverStagedHomes: string[] = [];
+		const driver = new AcpDriver({
+			bin: process.execPath,
+			binArgs: [server],
+			isolateHome: { geminiHome: fakeHome, parentDir },
+			leanAgent: () => createLeanAgentSpec({ tools: [{ name: "read" }, { name: "bash" }] }),
+			onHomeStaged: (homeDir) => {
+				driverStagedHomes.push(homeDir);
+				fs.writeFileSync(path.join(homeDir, "config", "gate-marker.json"), "{}");
+			},
+		});
+
+		const handle = await driver.run({
+			prompt: "ping",
+			cwd: dir,
+			model: "gemini-4-neon",
+			turnTimeoutMs: 5000,
+			inactivityTimeoutMs: 5000,
+			onActivity: () => undefined,
+		});
+		const outcome = await handle.outcome;
+		expect(outcome.status).toBe("OK");
+		expect(driverStagedHomes).toHaveLength(1);
+		const liveHome = driverStagedHomes[0]!;
+		expect(driver.snapshot().stagedHome).toBe(liveHome);
+		expect(fs.existsSync(path.join(liveHome, "config", "gate-marker.json"))).toBe(true);
+		expect(fs.existsSync(path.join(liveHome, "config", "agents", LEAN_AGENT_NAME, "agent.md"))).toBe(true);
+		await driver.close("shutdown");
 	});
 });

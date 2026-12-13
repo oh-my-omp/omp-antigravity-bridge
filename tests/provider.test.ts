@@ -8,6 +8,7 @@ import type {
 	DriverActivity,
 	DriverSnapshot,
 	DriverState,
+	NativeBackgroundInfo,
 	NativeDisplayEvent,
 	PromptImageBlock,
 	TurnDriver,
@@ -40,6 +41,7 @@ import {
 	TOOLS_DISABLED_NOTE,
 	TOOLS_DISABLED_RESULT,
 } from "../src/provider/digest.ts";
+import { buildSyncTranscript, packPromptFrame, SYNC_HISTORY_URI, SYNC_IMAGE_BUDGET_BYTES } from "../src/provider/history-sync.ts";
 import {
 	ANTIGRAVITY_API,
 	clampThinkingTier,
@@ -92,8 +94,11 @@ function makeSettings(overrides: Partial<BridgeSettings> = {}): BridgeSettings {
 		approvalsGateMode: "auto",
 		approvalsMode: "inherit",
 		digest: true,
+		handoff: "digest",
 		systemPrompt: true,
 		askTool: true,
+		webTools: false,
+		backgroundWatch: true,
 		leanAgent: false,
 		readOnly: false,
 		turnTimeoutMin: 15,
@@ -1303,5 +1308,211 @@ describe("provider/stream", () => {
 			sanitizer.push("MESSAGE>\nhidden\n</SYSTEM_MESSAGE>\n\nEnd") +
 			sanitizer.flush();
 		expect(combined).toBe("Start\nEnd");
+	});
+
+	it("projects sync transcripts and packs prompt frames within the 3 MiB image budget", () => {
+		const imgA: PromptImageBlock = { data: Buffer.from("image-a-bytes").toString("base64"), mimeType: "image/png" };
+		const imgB: PromptImageBlock = { data: Buffer.from("image-b-bytes").toString("base64"), mimeType: "image/jpeg" };
+		const messages: Message[] = [
+			userMsg("first question", 1, [imgA]),
+			assistantMsg("checking", "openai", 2, [{ id: "tc-1", name: "read", arguments: { b: 2, a: 1 } }]),
+			toolResultMsg("tc-1", "read", "secret-token", false, 3, [imgB]),
+		];
+
+		const sync = buildSyncTranscript(messages, {
+			redact: (text) => text.replace("secret-token", "[REDACTED]"),
+		});
+		expect(sync.entryCount).toBe(3);
+		expect(sync.images).toHaveLength(2);
+		expect(sync.images[0]!.mimeType).toBe("image/png");
+		expect(sync.images[1]!.mimeType).toBe("image/jpeg");
+		expect(sync.text).toContain("Previous OMP conversation");
+		expect(sync.text).toContain("[REDACTED]");
+		expect(sync.text).toContain(sync.images[0]!.sha256);
+
+		const under = packPromptFrame([imgA, imgA, imgB], sync.textBytes);
+		expect(under.overflow).toBe(false);
+		expect(under.droppedCount).toBe(0);
+		expect(under.images).toHaveLength(2);
+		expect(under.budgetBytes).toBe(SYNC_IMAGE_BUDGET_BYTES);
+
+		const bigImg1: PromptImageBlock = { data: "A".repeat(2 * 1024 * 1024), mimeType: "image/png" };
+		const bigImg2: PromptImageBlock = { data: "B".repeat(2 * 1024 * 1024), mimeType: "image/png" };
+		const over = packPromptFrame([bigImg1, bigImg2], 4_096);
+		expect(over.overflow).toBe(true);
+		expect(over.droppedCount).toBe(1);
+		expect(over.images).toHaveLength(1);
+		expect(over.images[0]!.data).toBe(bigImg2.data);
+		expect(over.totalBytes).toBeLessThanOrEqual(SYNC_IMAGE_BUDGET_BYTES);
+	});
+
+	it("wires handoff sync, falls back to G1 digest on 3 MiB or 96 KB overflow, and resets on compaction", async () => {
+		const driver = new FakeTurnDriver();
+		const store = new SessionStore({ filePath: path.join(tmpDir, "sessions.json"), debounceMs: 0 });
+		const logs: Array<{ event: string; level?: string; data?: Readonly<Record<string, unknown>> }> = [];
+
+		driver.autoBehavior = (turn) => {
+			turn.emit({ kind: "text", delta: "ok" });
+			turn.settle({ status: "OK", conversationId: turn.request.conversationId ?? "conv-sync" });
+		};
+
+		const streamSimple = createAntigravityStreamSimple({
+			driver,
+			store,
+			entries: FALLBACK_MODELS,
+			settings: makeSettings({ handoff: "sync" }),
+			log: (event, data, level) => logs.push({ event, level, data }),
+		});
+
+		const smallImg: PromptImageBlock = { data: Buffer.from("tiny").toString("base64"), mimeType: "image/png" };
+		await streamSimple(
+			makeModel(),
+			{
+				messages: [userMsg("earlier", 1, [smallImg]), assistantMsg("prior reply", "openai", 2), userMsg("now", 3)],
+				tools: [makeTool()],
+			},
+			{ sessionId: "sess-sync", cwd: "/work" },
+		).result();
+
+		expect(driver.requests[0]!.resources?.[0]?.uri).toBe(SYNC_HISTORY_URI);
+		expect(driver.requests[0]!.images).toHaveLength(1);
+		expect(logs.some((entry) => entry.event === "sync-budget-fallback")).toBe(false);
+
+		const hugeImg: PromptImageBlock = { data: "X".repeat(SYNC_IMAGE_BUDGET_BYTES + 1024), mimeType: "image/png" };
+		await streamSimple(
+			makeModel(),
+			{
+				messages: [
+					userMsg("earlier", 1, [smallImg]),
+					assistantMsg("prior reply", "openai", 2),
+					userMsg("now", 3),
+					assistantMsg("sync reply", "antigravity", 4),
+					userMsg("huge", 5, [hugeImg]),
+					assistantMsg("other provider", "openai", 6),
+					userMsg("next", 7),
+				],
+				tools: [makeTool()],
+			},
+			{ sessionId: "sess-sync", cwd: "/work" },
+		).result();
+
+		const fallbackLog = logs.find((entry) => entry.event === "sync-budget-fallback");
+		expect(fallbackLog?.level).toBe("warn");
+		expect(fallbackLog?.data?.reason).toBe("image-budget");
+		expect(driver.requests[1]!.resources?.[0]?.uri).toContain("context-digest");
+
+		await streamSimple(
+			makeModel(),
+			{
+				messages: [
+					userMsg("earlier", 1, [smallImg]),
+					assistantMsg("prior reply", "openai", 2),
+					userMsg("now", 3),
+					assistantMsg("sync reply", "antigravity", 4),
+					userMsg("huge", 5, [hugeImg]),
+					assistantMsg("other provider", "openai", 6),
+					userMsg("next", 7),
+					assistantMsg("fallback reply", "antigravity", 8),
+					userMsg("after fallback", 9),
+					assistantMsg("another foreign", "openai", 10),
+					userMsg("still digest", 11),
+				],
+				tools: [makeTool()],
+			},
+			{ sessionId: "sess-sync", cwd: "/work" },
+		).result();
+		expect(driver.requests[2]!.resources?.[0]?.uri).toContain("context-digest");
+
+		const key = makeSessionKey({ sessionId: "sess-sync", cwd: "/work", lean: false });
+		store.rotateOnCompaction(key);
+		await streamSimple(
+			makeModel(),
+			{
+				messages: [
+					userMsg("Prior model work/tool state available.\n<handoff>\nCompacted state.\n</handoff>", 20),
+					userMsg("continue after compaction", 21),
+				],
+				tools: [makeTool()],
+			},
+			{ sessionId: "sess-sync", cwd: "/work" },
+		).result();
+		expect(driver.requests[3]!.resources?.[0]?.uri).toBe(SYNC_HISTORY_URI);
+	});
+
+	it("appends promptAppend to system prompt, detects native background launches, and forwards all activities to onSubagentActivity", async () => {
+		const driver = new FakeTurnDriver();
+		const store = new SessionStore({ filePath: path.join(tmpDir, "sessions.json"), debounceMs: 0 });
+		let appendTextValue: string | undefined = "Extra workspace rule A.";
+		const bgEvents: NativeBackgroundInfo[] = [];
+		const subagentActivities: DriverActivity[] = [];
+
+		driver.autoBehavior = (turn) => {
+			turn.emit({ kind: "thinking", delta: "planning" });
+			turn.emit({
+				kind: "tool_call",
+				callId: "bg-1",
+				name: "run_command",
+				status: "completed",
+				rawInput: { CommandLine: "sleep 10", WaitMsBeforeAsync: 500 },
+				output: "Command is running as a background task",
+			});
+			turn.emit({ kind: "text", delta: "Started." });
+			turn.emit({ kind: "usage", usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 } });
+			turn.settle({ status: "OK", conversationId: "conv-bg" });
+		};
+
+		const streamSimple = createAntigravityStreamSimple({
+			driver,
+			store,
+			entries: FALLBACK_MODELS,
+			settings: makeSettings({ backgroundWatch: true }),
+			promptAppend: () => appendTextValue,
+			onNativeBackground: (info) => bgEvents.push(info),
+			onSubagentActivity: (activity) => subagentActivities.push(activity),
+		});
+
+		await streamSimple(
+			makeModel(),
+			{
+				systemPrompt: ["Base system prompt."],
+				messages: [userMsg("run job", 1)],
+				tools: [makeTool()],
+			},
+			{ sessionId: "sess-hooks", cwd: "/work" },
+		).result();
+
+		expect(driver.requests[0]!.prompt).toContain("Base system prompt.");
+		expect(driver.requests[0]!.prompt).toContain("Extra workspace rule A.");
+		expect(bgEvents).toHaveLength(1);
+		expect(bgEvents[0]!.conversationId).toBe("conv-bg");
+		expect(bgEvents[0]!.turnStartMs).toBeGreaterThan(0);
+		expect(subagentActivities.map((a) => a.kind)).toEqual(["thinking", "tool_call", "text", "usage"]);
+
+		appendTextValue = "Extra workspace rule B.";
+		driver.autoBehavior = (turn) => {
+			turn.emit({
+				kind: "tool_call",
+				callId: "daemon-1",
+				name: "run_command",
+				status: "completed",
+				rawInput: { CommandLine: "vite", WaitMsBeforeAsync: 500, IsDaemon: true },
+				output: "Command is running as a background task",
+			});
+			turn.emit({ kind: "text", delta: "Daemon started." });
+			turn.settle({ status: "OK", conversationId: "conv-bg" });
+		};
+
+		await streamSimple(
+			makeModel(),
+			{
+				systemPrompt: ["Base system prompt."],
+				messages: [userMsg("run job", 1), assistantMsg("Started.", "antigravity", 2), userMsg("start dev server", 3)],
+				tools: [makeTool()],
+			},
+			{ sessionId: "sess-hooks", cwd: "/work" },
+		).result();
+
+		expect(driver.requests[1]!.prompt).toContain("Extra workspace rule B.");
+		expect(bgEvents).toHaveLength(1);
 	});
 });

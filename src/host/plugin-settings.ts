@@ -4,6 +4,7 @@ import type {
 	ApprovalModeChoice,
 	BridgeSettings,
 	BridgeToolsMode,
+	HandoffMode,
 	NativeStepsMode,
 	ThinkingTier,
 	UsageEstimateMode,
@@ -18,8 +19,11 @@ export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
 	approvalsGateMode: "auto",
 	approvalsMode: "inherit",
 	digest: true,
+	handoff: "digest",
 	systemPrompt: true,
 	askTool: true,
+	webTools: false,
+	backgroundWatch: true,
 	leanAgent: false,
 	readOnly: false,
 	turnTimeoutMin: 15,
@@ -70,6 +74,7 @@ const NATIVE_STEPS_MODES: readonly NativeStepsMode[] = ["inline", "cards"];
 const APPROVAL_GATE_MODES: readonly ApprovalGateMode[] = ["auto", "dedicated", "off"];
 const APPROVAL_MODE_CHOICES: readonly ApprovalModeChoice[] = ["inherit", "ask", "allow", "deny"];
 const USAGE_ESTIMATE_MODES: readonly UsageEstimateMode[] = ["estimate", "off"];
+const HANDOFF_MODES: readonly HandoffMode[] = ["digest", "sync"];
 const THINKING_TIERS: readonly ThinkingTier[] = ["minimal", "low", "medium", "high", "xhigh"];
 
 export function resolveBridgeSettings(
@@ -96,8 +101,11 @@ export function resolveBridgeSettings(
 			parseEnum(raw.approvalsMode, APPROVAL_MODE_CHOICES) ??
 			DEFAULT_BRIDGE_SETTINGS.approvalsMode,
 		digest: parseBool(env.AGY_DIGEST) ?? parseBool(raw.digest) ?? DEFAULT_BRIDGE_SETTINGS.digest,
+		handoff: parseEnum(env.AGY_HANDOFF, HANDOFF_MODES) ?? parseEnum(raw.handoff, HANDOFF_MODES) ?? DEFAULT_BRIDGE_SETTINGS.handoff,
 		systemPrompt: parseBool(env.AGY_SYSTEM_PROMPT) ?? parseBool(raw.systemPrompt) ?? DEFAULT_BRIDGE_SETTINGS.systemPrompt,
 		askTool: parseBool(env.AGY_ASK_TOOL) ?? parseBool(raw.askTool) ?? DEFAULT_BRIDGE_SETTINGS.askTool,
+		webTools: parseBool(env.AGY_WEB_TOOLS) ?? parseBool(raw.webTools) ?? DEFAULT_BRIDGE_SETTINGS.webTools,
+		backgroundWatch: parseBool(env.AGY_BACKGROUND_WATCH) ?? parseBool(raw.backgroundWatch) ?? DEFAULT_BRIDGE_SETTINGS.backgroundWatch,
 		leanAgent: parseBool(env.AGY_LEAN_AGENT) ?? parseBool(raw.leanAgent) ?? DEFAULT_BRIDGE_SETTINGS.leanAgent,
 		readOnly: parseBool(env.AGY_READ_ONLY) ?? parseBool(raw.readOnly) ?? DEFAULT_BRIDGE_SETTINGS.readOnly,
 		turnTimeoutMin:

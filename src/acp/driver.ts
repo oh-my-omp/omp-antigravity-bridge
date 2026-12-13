@@ -63,6 +63,7 @@ export interface AcpDriverOptions {
 	readonly bin: string | (() => string);
 	readonly binArgs?: readonly string[] | (() => readonly string[]);
 	readonly isolateHome?: boolean | StageAgyHomeOptions;
+	readonly onHomeStaged?: (stagedHome: string) => void;
 	readonly leanAgent?: () => LeanAgentSpec | undefined;
 	readonly extraEnv?: Readonly<Record<string, string>>;
 	readonly mcpServers?: () => readonly AcpMcpServerConfig[];
@@ -362,6 +363,7 @@ export class AcpDriver implements TurnDriver {
 			bin,
 			binArgs: rawArgs,
 			isolateHome: this.#opts.isolateHome,
+			onHomeStaged: this.#opts.onHomeStaged,
 			leanAgent: lean,
 			extraEnv: this.#opts.extraEnv,
 			cwd: request.cwd,

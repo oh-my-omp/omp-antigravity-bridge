@@ -72,6 +72,11 @@
 				"default": true,
 				"description": "Include self-gating context digest of OMP-side turns and summaries"
 			},
+			"handoff": {
+				"type": "string",
+				"default": "digest",
+				"description": "Cross-provider context handoff mode: digest (G1 incremental summary) or sync (full history within budget)"
+			},
 			"systemPrompt": {
 				"type": "boolean",
 				"default": true,
@@ -81,6 +86,16 @@
 				"type": "boolean",
 				"default": true,
 				"description": "Register the AskAntigravity one-shot delegation tool"
+			},
+			"webTools": {
+				"type": "boolean",
+				"default": false,
+				"description": "Register opt-in agy_web_search and agy_read_url tools for non-Antigravity models"
+			},
+			"backgroundWatch": {
+				"type": "boolean",
+				"default": true,
+				"description": "Watch agy native background tasks and wake the model when they finish"
 			},
 			"leanAgent": {
 				"type": "boolean",

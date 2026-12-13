@@ -1,6 +1,14 @@
 import type { ExtensionAPI, RegisteredCommand } from "@oh-my-pi/pi-coding-agent";
 import { tr } from "../../omomp-shared/i18n.ts";
-import type { AgyModelEntry, BridgeLogFn, BridgeSettings, BridgeToolsMode, DriverSnapshot, NativeStepsMode } from "../contracts.ts";
+import type {
+	AgyModelEntry,
+	BridgeLogFn,
+	BridgeSettings,
+	BridgeToolsMode,
+	DriverSnapshot,
+	HandoffMode,
+	NativeStepsMode,
+} from "../contracts.ts";
 
 export const AGY_SUBCOMMANDS = [
 	"status",
@@ -8,6 +16,11 @@ export const AGY_SUBCOMMANDS = [
 	"clear",
 	"tools",
 	"steps",
+	"handoff",
+	"web",
+	"background",
+	"subagents",
+	"logs",
 	"auth",
 	"account",
 	"quota",
@@ -19,7 +32,10 @@ export const AGY_SUBCOMMANDS = [
 export type AgySubcommand = (typeof AGY_SUBCOMMANDS)[number];
 
 const BRIDGE_TOOL_MODES: readonly BridgeToolsMode[] = ["all", "codemode", "mcp", "none"];
+const TOOL_VISIBILITY_ACTIONS = ["hide", "show", "reset", "list"] as const;
 const NATIVE_STEP_MODES: readonly NativeStepsMode[] = ["inline", "cards"];
+const HANDOFF_MODES: readonly HandoffMode[] = ["digest", "sync"];
+const ON_OFF_VALUES = ["on", "off"] as const;
 
 export interface AgyArtifactItem {
 	readonly id: string;
@@ -32,6 +48,11 @@ export interface AgyTaskItem {
 	readonly id: string;
 	readonly title: string;
 	readonly status: string;
+}
+
+export interface AgyToolVisibility {
+	readonly visible: readonly string[];
+	readonly hidden: readonly string[];
 }
 
 export interface AgyCommandDeps {
@@ -50,6 +71,12 @@ export interface AgyCommandDeps {
 	readonly openArtifact?: (idOrName: string) => Promise<string> | string;
 	readonly listTasks: () => Promise<readonly AgyTaskItem[]> | readonly AgyTaskItem[];
 	readonly tailTask?: (id: string) => Promise<string> | string;
+	readonly getSubagentReport?: () => Promise<string> | string;
+	readonly getLogsInfo?: () => Promise<string> | string;
+	readonly getToolVisibility?: () => Promise<AgyToolVisibility> | AgyToolVisibility;
+	readonly hideTool?: (name: string) => Promise<boolean> | boolean;
+	readonly showTool?: (name: string) => Promise<boolean> | boolean;
+	readonly resetHiddenTools?: () => Promise<number> | number;
 	readonly log?: BridgeLogFn;
 	readonly writeStdout?: (chunk: string) => void;
 }
@@ -96,6 +123,16 @@ function isNativeStepsMode(value: string): value is NativeStepsMode {
 	return value === "inline" || value === "cards";
 }
 
+function isHandoffMode(value: string): value is HandoffMode {
+	return value === "digest" || value === "sync";
+}
+
+function parseOnOff(value: string | undefined): boolean | undefined {
+	if (value === "on") return true;
+	if (value === "off") return false;
+	return undefined;
+}
+
 function subcommandDescription(cmd: AgySubcommand): string {
 	switch (cmd) {
 		case "status":
@@ -105,9 +142,19 @@ function subcommandDescription(cmd: AgySubcommand): string {
 		case "clear":
 			return tr("Clear bound Antigravity sessions", "清除已绑定的 Antigravity 会话");
 		case "tools":
-			return tr("Configure bridged OMP tools mode (all|codemode|mcp|none)", "配置桥接工具模式 (all|codemode|mcp|none)");
+			return tr("Configure bridged OMP tools mode or hide/show tools", "配置桥接工具模式或隐藏/显示工具");
 		case "steps":
 			return tr("Configure native ACP step rendering (inline|cards)", "配置原生步骤展示方式 (inline|cards)");
+		case "handoff":
+			return tr("Configure mid-session handoff mode (digest|sync)", "配置会话中途交接模式 (digest|sync)");
+		case "web":
+			return tr("Toggle Antigravity web search and URL tools (on|off)", "开关 Antigravity 联网工具 (on|off)");
+		case "background":
+			return tr("Toggle background completion watcher (on|off)", "开关后台完成监听 (on|off)");
+		case "subagents":
+			return tr("Show tracked Antigravity subagent roster", "查看已追踪的 Antigravity 子代理列表");
+		case "logs":
+			return tr("Show daily log directory and recent events", "查看每日日志目录与近期事件");
 		case "auth":
 			return tr("Show Antigravity authentication guidance", "查看 Antigravity 认证指引");
 		case "account":
@@ -142,11 +189,20 @@ export function getAgyArgumentCompletions(argumentPrefix: string): AgyAutocomple
 	const argPrefix = (hasTrailingSpace ? "" : (parts[1] ?? "")).toLowerCase();
 
 	if (sub === "tools") {
-		const items = BRIDGE_TOOL_MODES.filter((mode) => mode.startsWith(argPrefix)).map((mode) => ({
+		const modeItems = BRIDGE_TOOL_MODES.filter((mode) => mode.startsWith(argPrefix)).map((mode) => ({
 			value: `tools ${mode}`,
 			label: mode,
 			description: tr(`Bridge tools mode: ${mode}`, `桥接工具模式：${mode}`),
 		}));
+		if (argPrefix.length === 0) {
+			return modeItems;
+		}
+		const actionItems = TOOL_VISIBILITY_ACTIONS.filter((action) => action.startsWith(argPrefix)).map((action) => ({
+			value: `tools ${action}`,
+			label: action,
+			description: tr(`Tool visibility action: ${action}`, `工具可见性操作：${action}`),
+		}));
+		const items = [...modeItems, ...actionItems];
 		return items.length > 0 ? items : null;
 	}
 
@@ -155,6 +211,24 @@ export function getAgyArgumentCompletions(argumentPrefix: string): AgyAutocomple
 			value: `steps ${mode}`,
 			label: mode,
 			description: tr(`Native steps mode: ${mode}`, `原生步骤模式：${mode}`),
+		}));
+		return items.length > 0 ? items : null;
+	}
+
+	if (sub === "handoff") {
+		const items = HANDOFF_MODES.filter((mode) => mode.startsWith(argPrefix)).map((mode) => ({
+			value: `handoff ${mode}`,
+			label: mode,
+			description: tr(`Handoff mode: ${mode}`, `交接模式：${mode}`),
+		}));
+		return items.length > 0 ? items : null;
+	}
+
+	if (sub === "web" || sub === "background") {
+		const items = ON_OFF_VALUES.filter((val) => val.startsWith(argPrefix)).map((val) => ({
+			value: `${sub} ${val}`,
+			label: val,
+			description: sub === "web" ? tr(`Web tools: ${val}`, `联网工具：${val}`) : tr(`Background watch: ${val}`, `后台监听：${val}`),
 		}));
 		return items.length > 0 ? items : null;
 	}
@@ -174,6 +248,9 @@ function formatStatusReport(deps: AgyCommandDeps): string {
 		`  stats:      spawns=${snap.stats.spawns} turns=${snap.stats.turns} reused=${snap.stats.reused} reconnects=${snap.stats.reconnects}`,
 		`  bridge:     ${settings.bridgeTools}${port !== undefined ? ` (port ${port})` : " (inactive)"}`,
 		`  steps:      ${settings.nativeSteps}`,
+		`  handoff:    ${settings.handoff}`,
+		`  webTools:   ${settings.webTools ? "on" : "off"}`,
+		`  background: ${settings.backgroundWatch ? "on" : "off"}`,
 		`  sessions:   ${sessions}`,
 		`  models:     ${models.length}`,
 		`  readOnly:   ${settings.readOnly ? "on" : "off"}`,
@@ -190,8 +267,11 @@ function formatSettingsSummary(settings: BridgeSettings): string {
 		`  approvalsGateMode:   ${settings.approvalsGateMode}`,
 		`  approvalsMode:       ${settings.approvalsMode}`,
 		`  digest:              ${settings.digest ? "on" : "off"}`,
+		`  handoff:             ${settings.handoff}`,
 		`  systemPrompt:        ${settings.systemPrompt ? "on" : "off"}`,
 		`  askTool:             ${settings.askTool ? "on" : "off"}`,
+		`  webTools:            ${settings.webTools ? "on" : "off"}`,
+		`  backgroundWatch:     ${settings.backgroundWatch ? "on" : "off"}`,
 		`  leanAgent:           ${settings.leanAgent ? "on" : "off"}`,
 		`  readOnly:            ${settings.readOnly ? "on" : "off"}`,
 		`  turnTimeoutMin:      ${settings.turnTimeoutMin}m`,
@@ -201,12 +281,99 @@ function formatSettingsSummary(settings: BridgeSettings): string {
 	].join("\n");
 }
 
-async function handleToolsCommand(
-	arg: string | undefined,
+async function handleToolVisibilityAction(
+	action: (typeof TOOL_VISIBILITY_ACTIONS)[number],
+	target: string | undefined,
 	ctx: AgyCommandContext,
 	deps: AgyCommandDeps,
 	write: (chunk: string) => void,
 ): Promise<void> {
+	if (action === "list") {
+		if (!deps.getToolVisibility) {
+			showReport(
+				ctx,
+				tr("Tool visibility listing is unavailable in this context.", "当前上下文不支持查看工具可见性列表。"),
+				"warning",
+				write,
+			);
+			return;
+		}
+		const visibility = await deps.getToolVisibility();
+		const mode = deps.getSettings().bridgeTools;
+		const visibleList = visibility.visible.length > 0 ? visibility.visible.join(", ") : tr("(none)", "（无）");
+		const hiddenList = visibility.hidden.length > 0 ? visibility.hidden.join(", ") : tr("(none)", "（无）");
+		const lines = [
+			tr(`Bridged Tools (mode: ${mode})`, `桥接工具（模式：${mode}）`),
+			`  ${tr("visible", "可见")} (${visibility.visible.length}): ${visibleList}`,
+			`  ${tr("hidden", "隐藏")} (${visibility.hidden.length}): ${hiddenList}`,
+		];
+		showReport(ctx, lines.join("\n"), "info", write);
+		return;
+	}
+
+	if (action === "reset") {
+		if (!deps.resetHiddenTools) {
+			showReport(ctx, tr("Tool visibility updates are unavailable in this context.", "当前上下文不支持修改工具可见性。"), "warning", write);
+			return;
+		}
+		const count = await deps.resetHiddenTools();
+		showReport(ctx, tr(`Reset ${count} hidden bridged tool(s).`, `已重置 ${count} 个隐藏的桥接工具。`), "info", write);
+		return;
+	}
+
+	if (!target) {
+		showReport(ctx, tr(`Usage: /agy tools ${action} <name>`, `用法：/agy tools ${action} <name>`), "error", write);
+		return;
+	}
+
+	if (action === "hide") {
+		if (!deps.hideTool) {
+			showReport(ctx, tr("Tool visibility updates are unavailable in this context.", "当前上下文不支持修改工具可见性。"), "warning", write);
+			return;
+		}
+		const changed = await deps.hideTool(target);
+		showReport(
+			ctx,
+			changed
+				? tr(`Hidden bridged tool "${target}".`, `已隐藏桥接工具 "${target}"。`)
+				: tr(`Bridged tool "${target}" is already hidden or unknown.`, `桥接工具 "${target}" 已隐藏或不存在。`),
+			"info",
+			write,
+		);
+		return;
+	}
+
+	if (!deps.showTool) {
+		showReport(ctx, tr("Tool visibility updates are unavailable in this context.", "当前上下文不支持修改工具可见性。"), "warning", write);
+		return;
+	}
+	const changed = await deps.showTool(target);
+	showReport(
+		ctx,
+		changed
+			? tr(`Restored bridged tool "${target}".`, `已恢复显示桥接工具 "${target}"。`)
+			: tr(`Bridged tool "${target}" was not hidden.`, `桥接工具 "${target}" 未被隐藏。`),
+		"info",
+		write,
+	);
+}
+
+function isToolVisibilityAction(value: string): value is (typeof TOOL_VISIBILITY_ACTIONS)[number] {
+	return value === "hide" || value === "show" || value === "reset" || value === "list";
+}
+
+async function handleToolsCommand(
+	rest: readonly string[],
+	ctx: AgyCommandContext,
+	deps: AgyCommandDeps,
+	write: (chunk: string) => void,
+): Promise<void> {
+	const arg = rest[0]?.toLowerCase();
+	if (arg && isToolVisibilityAction(arg)) {
+		await handleToolVisibilityAction(arg, rest[1]?.trim(), ctx, deps, write);
+		return;
+	}
+
 	const current = deps.getSettings().bridgeTools;
 	let nextMode: BridgeToolsMode | undefined;
 
@@ -229,8 +396,8 @@ async function handleToolsCommand(
 		showReport(
 			ctx,
 			tr(
-				`Invalid bridge tools mode "${arg}". Expected: all | codemode | mcp | none.`,
-				`无效的桥接工具模式 "${arg}"。可选值：all | codemode | mcp | none。`,
+				`Invalid bridge tools mode "${arg}". Expected: all | codemode | mcp | none | hide | show | reset | list.`,
+				`无效的桥接工具参数 "${arg}"。可选值：all | codemode | mcp | none | hide | show | reset | list。`,
 			),
 			"error",
 			write,
@@ -240,8 +407,8 @@ async function handleToolsCommand(
 		showReport(
 			ctx,
 			tr(
-				`Current bridge tools mode: ${current}. Usage: /agy tools <all|codemode|mcp|none>`,
-				`当前桥接工具模式：${current}。用法：/agy tools <all|codemode|mcp|none>`,
+				`Current bridge tools mode: ${current}. Usage: /agy tools <all|codemode|mcp|none|hide|show|reset|list>`,
+				`当前桥接工具模式：${current}。用法：/agy tools <all|codemode|mcp|none|hide|show|reset|list>`,
 			),
 			"info",
 			write,
@@ -308,6 +475,153 @@ async function handleStepsCommand(
 	}
 	const updated = await deps.updateSettings({ nativeSteps: nextMode });
 	showReport(ctx, tr(`Native steps mode set to ${updated.nativeSteps}.`, `原生步骤模式已设为 ${updated.nativeSteps}。`), "info", write);
+}
+
+async function handleHandoffCommand(
+	arg: string | undefined,
+	ctx: AgyCommandContext,
+	deps: AgyCommandDeps,
+	write: (chunk: string) => void,
+): Promise<void> {
+	const current = deps.getSettings().handoff;
+	let nextMode: HandoffMode | undefined;
+
+	if (arg && isHandoffMode(arg)) {
+		nextMode = arg;
+	} else if (!arg && ctx.hasUI && ctx.ui && deps.updateSettings) {
+		const choice = await ctx.ui.select(
+			tr(`Handoff mode (current: ${current})`, `交接模式（当前：${current}）`),
+			HANDOFF_MODES.map((mode) => ({
+				label: mode,
+				description: mode === current ? tr("current", "当前") : undefined,
+			})),
+		);
+		if (choice && isHandoffMode(choice)) {
+			nextMode = choice;
+		} else {
+			return;
+		}
+	} else if (arg) {
+		showReport(
+			ctx,
+			tr(`Invalid handoff mode "${arg}". Expected: digest | sync.`, `无效的交接模式 "${arg}"。可选值：digest | sync。`),
+			"error",
+			write,
+		);
+		return;
+	} else {
+		showReport(
+			ctx,
+			tr(
+				`Current handoff mode: ${current}. Usage: /agy handoff <digest|sync>`,
+				`当前交接模式：${current}。用法：/agy handoff <digest|sync>`,
+			),
+			"info",
+			write,
+		);
+		return;
+	}
+
+	if (!deps.updateSettings) {
+		showReport(ctx, tr("Settings updates are unavailable in this context.", "当前上下文不支持修改设置。"), "warning", write);
+		return;
+	}
+	const updated = await deps.updateSettings({ handoff: nextMode });
+	showReport(ctx, tr(`Handoff mode set to ${updated.handoff}.`, `交接模式已设为 ${updated.handoff}。`), "info", write);
+}
+
+async function handleBooleanSettingCommand(
+	key: "webTools" | "backgroundWatch",
+	commandName: "web" | "background",
+	enLabel: string,
+	zhLabel: string,
+	arg: string | undefined,
+	ctx: AgyCommandContext,
+	deps: AgyCommandDeps,
+	write: (chunk: string) => void,
+): Promise<void> {
+	const current = deps.getSettings()[key];
+	const currentLabel = current ? "on" : "off";
+	const parsed = parseOnOff(arg);
+	let nextValue: boolean | undefined;
+
+	if (parsed !== undefined) {
+		nextValue = parsed;
+	} else if (!arg && ctx.hasUI && ctx.ui && deps.updateSettings) {
+		const choice = await ctx.ui.select(
+			tr(`${enLabel} (current: ${currentLabel})`, `${zhLabel}（当前：${currentLabel}）`),
+			ON_OFF_VALUES.map((val) => ({
+				label: val,
+				description: val === currentLabel ? tr("current", "当前") : undefined,
+			})),
+		);
+		const selected = parseOnOff(choice);
+		if (selected !== undefined) {
+			nextValue = selected;
+		} else {
+			return;
+		}
+	} else if (arg) {
+		showReport(
+			ctx,
+			tr(`Invalid ${enLabel.toLowerCase()} value "${arg}". Expected: on | off.`, `无效的${zhLabel}设置 "${arg}"。可选值：on | off。`),
+			"error",
+			write,
+		);
+		return;
+	} else {
+		showReport(
+			ctx,
+			tr(
+				`Current ${enLabel.toLowerCase()}: ${currentLabel}. Usage: /agy ${commandName} <on|off>`,
+				`当前${zhLabel}：${currentLabel}。用法：/agy ${commandName} <on|off>`,
+			),
+			"info",
+			write,
+		);
+		return;
+	}
+
+	if (!deps.updateSettings) {
+		showReport(ctx, tr("Settings updates are unavailable in this context.", "当前上下文不支持修改设置。"), "warning", write);
+		return;
+	}
+	const updated = await deps.updateSettings(key === "webTools" ? { webTools: nextValue } : { backgroundWatch: nextValue });
+	const updatedLabel = updated[key] ? "on" : "off";
+	showReport(ctx, tr(`${enLabel} set to ${updatedLabel}.`, `${zhLabel}已设为 ${updatedLabel}。`), "info", write);
+}
+
+async function handleSettingsToggle(
+	selected: string,
+	ctx: AgyCommandContext,
+	deps: AgyCommandDeps,
+	write: (chunk: string) => void,
+): Promise<boolean> {
+	const settings = deps.getSettings();
+	if (
+		selected !== "handoff" &&
+		selected !== "webTools" &&
+		selected !== "backgroundWatch" &&
+		selected !== "leanAgent" &&
+		selected !== "readOnly"
+	) {
+		return false;
+	}
+	if (!deps.updateSettings) {
+		showReport(ctx, tr("Settings updates are unavailable in this context.", "当前上下文不支持修改设置。"), "warning", write);
+		return true;
+	}
+	if (selected === "handoff") {
+		const nextMode: HandoffMode = settings.handoff === "digest" ? "sync" : "digest";
+		const updated = await deps.updateSettings({ handoff: nextMode });
+		showReport(ctx, tr(`Handoff mode set to ${updated.handoff}.`, `交接模式已设为 ${updated.handoff}。`), "info", write);
+		return true;
+	}
+	const nextBool = !settings[selected];
+	const updated = await deps.updateSettings({ [selected]: nextBool });
+	const stateText = updated[selected] ? "on" : "off";
+	showReport(ctx, tr(`${selected} set to ${stateText}.`, `${selected} 已设为 ${stateText}。`), "info", write);
+	return true;
 }
 
 async function handleArtifactsCommand(
@@ -389,11 +703,50 @@ export function createAgyCommand(deps: AgyCommandDeps): {
 				return;
 			}
 			case "tools": {
-				await handleToolsCommand(rest[0]?.toLowerCase(), ctx, deps, write);
+				await handleToolsCommand(rest, ctx, deps, write);
 				return;
 			}
 			case "steps": {
 				await handleStepsCommand(rest[0]?.toLowerCase(), ctx, deps, write);
+				return;
+			}
+			case "handoff": {
+				await handleHandoffCommand(rest[0]?.toLowerCase(), ctx, deps, write);
+				return;
+			}
+			case "web": {
+				await handleBooleanSettingCommand("webTools", "web", "Web tools", "联网工具", rest[0]?.toLowerCase(), ctx, deps, write);
+				return;
+			}
+			case "background": {
+				await handleBooleanSettingCommand(
+					"backgroundWatch",
+					"background",
+					"Background watch",
+					"后台监听",
+					rest[0]?.toLowerCase(),
+					ctx,
+					deps,
+					write,
+				);
+				return;
+			}
+			case "subagents": {
+				if (!deps.getSubagentReport) {
+					showReport(ctx, tr("Subagent tracking is unavailable in this context.", "当前上下文未启用子代理追踪。"), "info", write);
+					return;
+				}
+				const report = await deps.getSubagentReport();
+				showReport(ctx, report, "info", write);
+				return;
+			}
+			case "logs": {
+				if (!deps.getLogsInfo) {
+					showReport(ctx, tr("Daily logs are unavailable in this context.", "当前上下文未启用每日日志。"), "info", write);
+					return;
+				}
+				const report = await deps.getLogsInfo();
+				showReport(ctx, report, "info", write);
 				return;
 			}
 			case "auth": {
@@ -420,20 +773,57 @@ export function createAgyCommand(deps: AgyCommandDeps): {
 				return;
 			}
 			case "settings": {
+				const settings = deps.getSettings();
 				if (!ctx.hasUI || !ctx.ui) {
-					showReport(ctx, formatSettingsSummary(deps.getSettings()), "info", write);
+					showReport(ctx, formatSettingsSummary(settings), "info", write);
 					return;
 				}
-				const selected = await ctx.ui.select(
-					tr("Antigravity Bridge", "Antigravity 桥接"),
-					AGY_SUBCOMMANDS.filter((cmd) => cmd !== "settings").map((cmd) => ({
-						label: cmd,
-						description: subcommandDescription(cmd),
-					})),
-				);
-				if (selected) {
-					await dispatch(selected.toLowerCase(), [], ctx);
+				const commandOptions = AGY_SUBCOMMANDS.filter(
+					(cmd) => cmd !== "settings" && cmd !== "handoff" && cmd !== "web" && cmd !== "background",
+				).map((cmd) => ({
+					label: cmd,
+					description: subcommandDescription(cmd),
+				}));
+				const toggleOptions: { label: string; description: string }[] = [
+					{
+						label: "handoff",
+						description: tr(`Toggle handoff mode (current: ${settings.handoff})`, `切换交接模式（当前：${settings.handoff}）`),
+					},
+					{
+						label: "webTools",
+						description: tr(
+							`Toggle web tools (current: ${settings.webTools ? "on" : "off"})`,
+							`切换联网工具（当前：${settings.webTools ? "on" : "off"}）`,
+						),
+					},
+					{
+						label: "backgroundWatch",
+						description: tr(
+							`Toggle background watch (current: ${settings.backgroundWatch ? "on" : "off"})`,
+							`切换后台监听（当前：${settings.backgroundWatch ? "on" : "off"}）`,
+						),
+					},
+					{
+						label: "leanAgent",
+						description: tr(
+							`Toggle leanAgent (current: ${settings.leanAgent ? "on" : "off"})`,
+							`切换 leanAgent（当前：${settings.leanAgent ? "on" : "off"}）`,
+						),
+					},
+					{
+						label: "readOnly",
+						description: tr(
+							`Toggle readOnly (current: ${settings.readOnly ? "on" : "off"})`,
+							`切换 readOnly（当前：${settings.readOnly ? "on" : "off"}）`,
+						),
+					},
+				];
+				const selected = await ctx.ui.select(tr("Antigravity Bridge", "Antigravity 桥接"), [...commandOptions, ...toggleOptions]);
+				if (!selected) return;
+				if (await handleSettingsToggle(selected, ctx, deps, write)) {
+					return;
 				}
+				await dispatch(selected.toLowerCase(), [], ctx);
 				return;
 			}
 			default: {
@@ -451,10 +841,7 @@ export function createAgyCommand(deps: AgyCommandDeps): {
 	};
 
 	return {
-		description: tr(
-			"Antigravity bridge control: status, doctor, clear, tools, steps, auth, account, quota, artifacts, tasks, settings",
-			"Antigravity 桥接控制：status, doctor, clear, tools, steps, auth, account, quota, artifacts, tasks, settings",
-		),
+		description: tr(`Antigravity bridge control: ${AGY_SUBCOMMANDS.join(", ")}`, `Antigravity 桥接控制：${AGY_SUBCOMMANDS.join(", ")}`),
 		getArgumentCompletions: getAgyArgumentCompletions,
 		handler: async (args: string, ctx: AgyCommandContext): Promise<void> => {
 			deps.log?.("agy-command", { args }, "info");
