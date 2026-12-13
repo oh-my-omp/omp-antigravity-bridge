@@ -13,5 +13,6 @@
 			"tsconfig.json",
 			"omomp-shared.json"
 		]
-	}
+	},
+	"overrides": [{ "includes": ["omomp-shared/**"], "formatter": { "enabled": false } }]
 }
