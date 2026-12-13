@@ -576,6 +576,39 @@ describe("src/acp/events.ts", () => {
 		expect(mapStopReason("cancelled")).toEqual({ status: "ABORTED", aborted: true });
 		expect(mapStopReason("refusal").status).toBe("ERROR");
 	});
+
+	test("a bridge_poll_result call carries the bridge callId it polls, from start through completion", () => {
+		const tracker = new Map<string, TrackedToolCall>();
+		const started = mapSessionUpdate(
+			{
+				sessionUpdate: "tool_call",
+				toolCallId: "agy-call-7",
+				name: "mcp_pi-bridge_bridge_poll_result",
+				title: "Running mcp_pi-bridge_bridge_poll_result",
+				kind: "other",
+				rawInput: { callId: "bridge-call-uuid" },
+			},
+			tracker,
+		);
+		const completed = mapSessionUpdate(
+			{
+				sessionUpdate: "tool_call_update",
+				toolCallId: "agy-call-7",
+				status: "completed",
+				content: [{ type: "content", content: { type: "text", text: "build finished" } }],
+			},
+			tracker,
+		);
+		for (const activities of [started, completed]) {
+			expect(activities[0]).toMatchObject({
+				kind: "tool_call",
+				callId: "agy-call-7",
+				name: "bridge_poll_result",
+				mcpServer: "pi-bridge",
+				callIdArgument: "bridge-call-uuid",
+			});
+		}
+	});
 });
 
 describe("src/acp/connection.ts and src/acp/driver.ts", () => {
@@ -674,6 +707,29 @@ describe("src/acp/connection.ts and src/acp/driver.ts", () => {
 		expect(leanPayload.sessionParams[0]?.argv).toContain("--agent");
 		expect(leanPayload.sessionParams[0]?.argv).toContain("pi-bridge-lean");
 		await leanDriver.close("shutdown");
+	});
+
+	test("activeHandle is the handle run() resolved for as long as the turn runs", async () => {
+		const dir = makeTempDir("acp-handle-");
+		const server = writeFakeAcpServer(dir);
+		const driver = new AcpDriver({
+			bin: process.execPath,
+			binArgs: [server],
+			extraEnv: { FAKE_ACP_MODE: "slow", FAKE_ACP_DELAY_MS: "300" },
+		});
+		const handle = await driver.run({
+			prompt: "hold",
+			cwd: dir,
+			model: "gemini-4-neon",
+			turnTimeoutMs: 5000,
+			inactivityTimeoutMs: 5000,
+			onActivity: () => {},
+		});
+		expect(driver.activeHandle).toBe(handle);
+		expect(driver.activeHandle).toBe(driver.activeHandle);
+		expect((await handle.outcome).status).toBe("OK");
+		expect(driver.activeHandle).toBeNull();
+		await driver.close("shutdown");
 	});
 
 	test("handles session/request_permission fail-closed, auto, and parked human handler with always-memory", async () => {

@@ -14,6 +14,7 @@ export interface TrackedToolCall {
 	readonly command?: string;
 	readonly query?: string;
 	readonly diff?: string;
+	readonly callIdArgument?: string;
 	readonly rawInput?: unknown;
 }
 
@@ -186,6 +187,7 @@ export function mapSessionUpdate(update: unknown, tracker?: Map<string, TrackedT
 				rawDiff?.path;
 			const command = firstString(args, ["command", "CommandLine", "cmd"]);
 			const query = firstString(args, ["query", "Query", "pattern", "Pattern", "SearchQuery"]);
+			const callIdArgument = stringField(args.callId);
 			const hasRawInput = Object.keys(args).length > 0;
 			const tracked: TrackedToolCall = {
 				name,
@@ -194,6 +196,7 @@ export function mapSessionUpdate(update: unknown, tracker?: Map<string, TrackedT
 				...(command ? { command } : {}),
 				...(query ? { query } : {}),
 				...(diff ? { diff } : {}),
+				...(callIdArgument ? { callIdArgument } : {}),
 				...(hasRawInput ? { rawInput: args } : {}),
 			};
 			tracker?.set(callId, tracked);
@@ -208,6 +211,7 @@ export function mapSessionUpdate(update: unknown, tracker?: Map<string, TrackedT
 					...(command ? { command } : {}),
 					...(query ? { query } : {}),
 					...(diff ? { diff } : {}),
+					...(callIdArgument ? { callIdArgument } : {}),
 					...(hasRawInput ? { rawInput: args } : {}),
 				},
 			];
@@ -249,6 +253,7 @@ export function mapSessionUpdate(update: unknown, tracker?: Map<string, TrackedT
 					...(tracked?.query ? { query: tracked.query } : {}),
 					...(output !== undefined ? { output } : {}),
 					...(diff ? { diff } : {}),
+					...(tracked?.callIdArgument ? { callIdArgument: tracked.callIdArgument } : {}),
 					...(tracked?.rawInput !== undefined ? { rawInput: tracked.rawInput } : {}),
 				},
 			];

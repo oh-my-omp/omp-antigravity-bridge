@@ -47,7 +47,7 @@ import type {
 import { readHostApprovalPosture, resolveAcpPermissionPolicy, resolveEffectiveGateMode } from "./src/host/approval-settings.ts";
 import { compactOmpUserMessageText, extractContextSystemPrompt } from "./src/host/context.ts";
 import { readDirectTools } from "./src/host/direct-tools.ts";
-import { createBridgeSettingsStore, loadBridgeSettings, resolveBridgeSettings } from "./src/host/plugin-settings.ts";
+import { createBridgeSettingsStore, loadBridgeSettings } from "./src/host/plugin-settings.ts";
 import { readPromptAppend } from "./src/host/prompt-append.ts";
 import { listVisibleSkills, readSkillBody } from "./src/host/skills.ts";
 import { buildBridgeCatalogFromHost } from "./src/host/tool-catalog.ts";
@@ -179,7 +179,8 @@ function formatQuotaReport(binary: string): Promise<string> {
 			lines.push(group.name);
 			for (const bucket of group.buckets) {
 				const pct = Math.round(bucket.remainingFraction * 100);
-				const reset = bucket.resetTime ? ` · resets ${resetLabel(bucket.resetTime)}` : "";
+				const label = bucket.resetTime ? resetLabel(bucket.resetTime) : "";
+				const reset = label ? ` · ${label}` : "";
 				lines.push(`  ${quotaBar(bucket.remainingFraction)} ${pct}% ${bucket.name}${reset}`);
 			}
 		}
@@ -284,7 +285,11 @@ export function createAntigravityBridgeExtension(overrides: AntigravityBridgeOve
 	return async function antigravityBridgeExtension(pi: ExtensionAPI): Promise<void> {
 		const agentDir = overrides.agentDir ?? defaultAgentDir();
 		const logsDir = defaultLogsDir(agentDir);
-		const baseSettings = resolveBridgeSettings(overrides.initialSettings, process.env);
+		const loadBaseSettings = async (cwd: string): Promise<BridgeSettings> => {
+			const loaded = await loadBridgeSettings(cwd, process.env);
+			return overrides.initialSettings ? { ...loaded, ...overrides.initialSettings } : loaded;
+		};
+		const baseSettings = await loadBaseSettings(process.cwd());
 		const settingsStore = createBridgeSettingsStore(baseSettings);
 		const getSettings = (): BridgeSettings => settingsStore.get();
 		const getBinary = (): string => resolveAgyBinary(getSettings().binary);
@@ -495,8 +500,14 @@ export function createAntigravityBridgeExtension(overrides: AntigravityBridgeOve
 
 		const handleNativeStep = (event: NativeDisplayEvent, mode = getSettings().nativeSteps): string | undefined => {
 			if (event.name === POLL_TOOL_NAME) {
-				const view = event.callId ? roundTrips.poll(event.callId) : undefined;
-				const { switched, live } = foldPollEvent(pollRuns, event, view, new Date());
+				const polled = event.callIdArgument;
+				const view = polled ? roundTrips.poll(polled) : undefined;
+				const { switched, live } = foldPollEvent(
+					pollRuns,
+					{ status: event.status, ...(polled ? { callId: polled } : {}) },
+					view,
+					new Date(),
+				);
 				if (switched && mode === "cards") {
 					emitDisplayCard(pi, POLL_RUN_CARD, switched, pollRunSummary(switched));
 				}
@@ -801,8 +812,7 @@ export function createAntigravityBridgeExtension(overrides: AntigravityBridgeOve
 			modelChanges.baseline(ctx.model);
 
 			try {
-				const loaded = await loadBridgeSettings(currentCwd, process.env);
-				settingsStore.setBase(overrides.initialSettings ? { ...loaded, ...overrides.initialSettings } : loaded);
+				settingsStore.setBase(await loadBaseSettings(currentCwd));
 			} catch (err) {
 				log("settings-load-failed", { error: err instanceof Error ? err.message : String(err) }, "warn");
 			}
