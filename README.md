@@ -35,17 +35,17 @@ omp plugin install git+https://github.com/oh-my-omp/omp-antigravity-bridge.git
 
 ## Settings
 
-Configure via `omp` plugin settings (`omp.settings` for `omp-antigravity-bridge`) or override with `AGY_*` environment variables:
+Settings are `omp` plugin settings of `omp-antigravity-bridge`, declared in its `package.json` (`omp.settings`). Set them globally with `omp plugin config set omp-antigravity-bridge <key> <value>` or the `/agy` switches below, per project in `.omp/plugin-overrides.json` (`{"settings": {"omp-antigravity-bridge": {…}}}`), or per process with the `AGY_*` variable, which wins over both. An invalid value is logged as a warning and the next source applies; so is a settings file that cannot be read.
 
 | Setting | Env Var | Type | Default | Description |
 | --- | --- | --- | --- | --- |
-| `binary` | `AGY_BIN` | `string` | `""` | Path to the `agy` binary; empty uses `AGY_BIN` or `PATH` lookup |
-| `bridgeTools` | `AGY_BRIDGE_TOOLS` | `string` | `"all"` | `omp` tools exposed to `agy` via the MCP bridge: `all`, `codemode`, `mcp`, or `none` |
-| `nativeSteps` | `AGY_NATIVE_STEPS` | `string` | `"inline"` | How `agy` native ACP tool steps render: `inline` (in thinking stream) or `cards` (JSX cards) |
-| `approvalsGateMode` | `AGY_APPROVALS_GATE_MODE` | `string` | `"auto"` | Approval gate activation mode: `auto`, `dedicated`, or `off` |
-| `approvalsMode` | `AGY_APPROVALS_MODE` | `string` | `"inherit"` | Approval decision mode: `inherit` (follow `omp` settings), `ask`, `allow`, or `deny` |
+| `binary` | `AGY_BIN` | `string` | `""` | Path to the `agy` binary; empty looks `agy` up on `PATH` |
+| `bridgeTools` | `AGY_BRIDGE_TOOLS` | `enum` | `"all"` | `omp` tools exposed to `agy` via the MCP bridge: `all`, `codemode`, `mcp`, or `none` |
+| `nativeSteps` | `AGY_NATIVE_STEPS` | `enum` | `"inline"` | How `agy` native ACP tool steps render: `inline` (in thinking stream) or `cards` (JSX cards) |
+| `approvalsGateMode` | `AGY_APPROVALS_GATE_MODE` | `enum` | `"auto"` | Approval gate activation mode: `auto`, `dedicated`, or `off` |
+| `approvalsMode` | `AGY_APPROVALS_MODE` | `enum` | `"inherit"` | Approval decision mode: `inherit` (follow `omp` settings), `ask`, `allow`, or `deny` |
 | `digest` | `AGY_DIGEST` | `boolean` | `true` | Include self-gating context digest of `omp`-side turns and summaries |
-| `handoff` | `AGY_HANDOFF` | `string` | `"digest"` | Cross-provider context handoff mode: `digest` or `sync` |
+| `handoff` | `AGY_HANDOFF` | `enum` | `"digest"` | Cross-provider context handoff mode: `digest` or `sync` |
 | `systemPrompt` | `AGY_SYSTEM_PROMPT` | `boolean` | `true` | Forward relevant `omp` system prompt blocks (rules, skills, append prompt) to `agy` |
 | `askTool` | `AGY_ASK_TOOL` | `boolean` | `true` | Register the `AskAntigravity` one-shot delegation tool |
 | `webTools` | `AGY_WEB_TOOLS` | `boolean` | `false` | Register opt-in `agy_web_search` and `agy_read_url` tools |
@@ -55,15 +55,16 @@ Configure via `omp` plugin settings (`omp.settings` for `omp-antigravity-bridge`
 | `turnTimeoutMin` | `AGY_TURN_TIMEOUT_MIN` | `number` | `15` | Overall turn timeout in minutes (paused while parked on `omp` tool calls) |
 | `inactivityTimeoutMin` | `AGY_INACTIVITY_TIMEOUT_MIN` | `number` | `5` | Idle stall timeout in minutes (paused while parked on `omp` tool calls) |
 | `acpSessionTimeoutMs` | `AGY_ACP_SESSION_TIMEOUT_MS` | `number` | `30000` | Timeout in milliseconds for ACP `session/new` and `session/load` RPCs |
-| `acpUsageEstimate` | `AGY_USAGE_ESTIMATE` | `string` | `"estimate"` | Usage fallback and footer estimate display: `estimate` or `off` |
+| `acpUsageEstimate` | `AGY_USAGE_ESTIMATE` | `enum` | `"estimate"` | Usage fallback and footer estimate display: `estimate` or `off` |
 | `defaultModel` | `AGY_DEFAULT_MODEL` | `string` | `"gemini-4-hydrogen"` | Default model for `AskAntigravity` |
-| `defaultThinking` | `AGY_DEFAULT_THINKING` | `string` | `"medium"` | Default thinking effort for `AskAntigravity`: `minimal`, `low`, `medium`, `high`, or `xhigh` |
+| `defaultThinking` | `AGY_DEFAULT_THINKING` | `enum` | `"medium"` | Default thinking effort for `AskAntigravity`: `minimal`, `low`, `medium`, `high`, or `xhigh` |
+| `debug` | `AGY_DEBUG` | `boolean` | `false` | Send debug-level bridge events to the `omp` log and keep every level in the daily support logs |
 
-Additional customization files under `<agentDir>/antigravity-bridge/`:
+Additional customization files live in `antigravity-bridge/` under `omp`'s agent directory (`~/.omp/agent` unless `PI_CODING_AGENT_DIR` or an `omp` profile moves it):
 
 - `direct-tools.txt`: one tool name per line to expose directly on ACP alongside default builtins.
 - `prompt-append.md`: extra instructions appended to the system prompt sent to `agy`.
-- `logs/<YYYY-MM-DD>.ndjson`: 14-day rotated, secret-redacted daily support logs (`AGY_DEBUG=1` logs all levels).
+- `logs/<YYYY-MM-DD>.ndjson`: 14-day rotated, secret-redacted daily support logs (`debug` logs all levels).
 
 ## `/agy` Command
 
@@ -85,3 +86,5 @@ Additional customization files under `<agentDir>/antigravity-bridge/`:
 | `/agy quota` | Show remaining Antigravity model quota |
 | `/agy artifacts [open <id\|name>]` | List or open artifacts in the active Antigravity conversation |
 | `/agy tasks [tail <id>]` | List or tail background task logs in the active Antigravity conversation |
+
+`/agy tools <mode>`, `/agy steps`, `/agy handoff`, `/agy web`, `/agy background` and the toggles in the `/agy` settings menu save to the global plugin settings, like `omp plugin config set`. When an `AGY_*` variable or the project's `.omp/plugin-overrides.json` still sets that key, the command says so and names the value that stays in effect. `webTools` and `askTool` register their tools when `omp` starts, so a change to them takes effect on the next start.

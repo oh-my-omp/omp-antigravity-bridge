@@ -26,12 +26,7 @@ import {
 	stripMcpToolCommandsSection,
 } from "../src/host/context.ts";
 import { DIRECT_TOOLS_FILENAME, directToolsPath, readDirectTools } from "../src/host/direct-tools.ts";
-import {
-	createBridgeSettingsStore,
-	DEFAULT_BRIDGE_SETTINGS,
-	loadBridgeSettings,
-	resolveBridgeSettings,
-} from "../src/host/plugin-settings.ts";
+import { DEFAULT_BRIDGE_SETTINGS, loadBridgeSettings, PLUGIN_ID, resolveBridgeSettings } from "../src/host/plugin-settings.ts";
 import { PROMPT_APPEND_FILENAME, promptAppendPath, readPromptAppend } from "../src/host/prompt-append.ts";
 import {
 	activateSkillSchema,
@@ -110,11 +105,11 @@ afterEach(() => {
 
 describe("host/plugin-settings", () => {
 	test("returns defaults when raw settings and env are empty", () => {
-		expect(resolveBridgeSettings({}, {})).toEqual(DEFAULT_BRIDGE_SETTINGS);
+		expect(resolveBridgeSettings({}, {})).toEqual({ settings: DEFAULT_BRIDGE_SETTINGS, invalid: [] });
 	});
 
 	test("applies raw plugin settings and lets env overrides win", () => {
-		const resolved = resolveBridgeSettings(
+		const { settings: resolved, invalid } = resolveBridgeSettings(
 			{
 				binary: "/usr/local/bin/agy",
 				bridgeTools: "mcp",
@@ -183,10 +178,11 @@ describe("host/plugin-settings", () => {
 			defaultThinking: "xhigh",
 			debug: false,
 		});
+		expect(invalid).toEqual([]);
 	});
 
-	test("ignores invalid raw and env values", () => {
-		const resolved = resolveBridgeSettings(
+	test("falls back past invalid env and raw values and names each one", () => {
+		const { settings: resolved, invalid } = resolveBridgeSettings(
 			{
 				bridgeTools: "invalid",
 				handoff: "unknown",
@@ -213,27 +209,58 @@ describe("host/plugin-settings", () => {
 		expect(resolved.inactivityTimeoutMin).toBe(5);
 		expect(resolved.digest).toBe(true);
 		expect(resolved.defaultThinking).toBe("medium");
+		expect(invalid).toEqual([
+			"AGY_BRIDGE_TOOLS",
+			"bridgeTools",
+			"AGY_DIGEST",
+			"AGY_HANDOFF",
+			"handoff",
+			"AGY_WEB_TOOLS",
+			"webTools",
+			"AGY_BACKGROUND_WATCH",
+			"backgroundWatch",
+			"AGY_TURN_TIMEOUT_MIN",
+			"turnTimeoutMin",
+			"AGY_INACTIVITY_TIMEOUT_MIN",
+			"defaultThinking",
+		]);
 	});
 
-	test("supports mutable runtime session overrides", () => {
-		const store = createBridgeSettingsStore(DEFAULT_BRIDGE_SETTINGS);
-		expect(store.get().nativeSteps).toBe("inline");
-		store.update({ nativeSteps: "cards", readOnly: true });
-		expect(store.get().nativeSteps).toBe("cards");
-		expect(store.get().readOnly).toBe(true);
-		expect(store.getOverrides()).toEqual({ nativeSteps: "cards", readOnly: true });
-		store.setBase({ ...DEFAULT_BRIDGE_SETTINGS, defaultModel: "gemini-4-carbon" });
-		expect(store.get().defaultModel).toBe("gemini-4-carbon");
-		expect(store.get().nativeSteps).toBe("cards");
-		store.resetOverrides();
-		expect(store.get().nativeSteps).toBe("inline");
-		expect(store.getOverrides()).toEqual({});
-	});
-
-	test("loadBridgeSettings resolves cleanly for a temp directory", async () => {
+	test("loadBridgeSettings warns about a project's invalid setting and keeps its valid ones", async () => {
 		const dir = makeTempDir("omp-bridge-settings-");
-		const settings = await loadBridgeSettings(dir, { AGY_DEFAULT_MODEL: "gemini-4-neon" });
+		fs.mkdirSync(path.join(dir, ".omp"));
+		fs.writeFileSync(
+			path.join(dir, ".omp", "plugin-overrides.json"),
+			JSON.stringify({ settings: { [PLUGIN_ID]: { nativeSteps: "card", handoff: "sync" } } }),
+		);
+		const warnings: { message: string; data: unknown }[] = [];
+		const settings = await loadBridgeSettings(
+			dir,
+			{ AGY_DEFAULT_MODEL: "gemini-4-neon" },
+			{ warn: (message: string, data?: unknown) => void warnings.push({ message, data }) },
+		);
+		expect(settings.handoff).toBe("sync");
+		expect(settings.nativeSteps).toBe("inline");
 		expect(settings.defaultModel).toBe("gemini-4-neon");
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]?.message).toBe("antigravity-bridge ignored invalid plugin settings");
+		expect(warnings[0]?.data).toEqual({ keys: expect.arrayContaining(["nativeSteps"]) });
+	});
+
+	test("loadBridgeSettings warns when plugin settings cannot be read and still applies env", async () => {
+		const warnings: { message: string; data: unknown }[] = [];
+		const settings = await loadBridgeSettings(
+			makeTempDir("omp-bridge-settings-"),
+			{ AGY_NATIVE_STEPS: "cards" },
+			{ warn: (message: string, data?: unknown) => void warnings.push({ message, data }) },
+			async () => {
+				throw new Error("omp-plugins.lock.json is not JSON");
+			},
+		);
+		expect(settings).toEqual({ ...DEFAULT_BRIDGE_SETTINGS, nativeSteps: "cards" });
+		expect(warnings).toEqual([
+			{ message: "antigravity-bridge could not read its plugin settings", data: { error: "omp-plugins.lock.json is not JSON" } },
+		]);
 	});
 });
 

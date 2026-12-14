@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { type Api, type Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-ai";
 import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
+import { getAgentDir } from "@oh-my-pi/pi-utils";
 import type { AgyModelEntry, ThinkingTier } from "../contracts.ts";
 
 export const MODELS_CACHE_TTL_MS = 5 * 60_000;
@@ -86,12 +86,8 @@ interface ModelsCachePayload {
 	readonly savedAt: number;
 }
 
-function defaultAgentDir(): string {
-	return process.env.OMP_AGENT_DIR || process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".omp", "agent");
-}
-
 export function defaultModelsCachePath(agentDir?: string): string {
-	return path.join(agentDir ?? defaultAgentDir(), "antigravity-bridge", "models-cache.json");
+	return path.join(agentDir ?? getAgentDir(), "antigravity-bridge", "models-cache.json");
 }
 
 export function normalizeSlug(value: string): string {

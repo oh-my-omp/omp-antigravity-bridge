@@ -45,97 +45,158 @@
 			"binary": {
 				"type": "string",
 				"default": "",
-				"description": "Path to the agy binary; empty uses AGY_BIN or PATH lookup"
+				"env": "AGY_BIN",
+				"description": "Path to the agy binary; empty looks agy up on PATH"
 			},
 			"bridgeTools": {
-				"type": "string",
+				"type": "enum",
+				"values": [
+					"all",
+					"codemode",
+					"mcp",
+					"none"
+				],
 				"default": "all",
+				"env": "AGY_BRIDGE_TOOLS",
 				"description": "OMP tools exposed to agy via the MCP bridge: all, codemode, mcp, or none"
 			},
 			"nativeSteps": {
-				"type": "string",
+				"type": "enum",
+				"values": [
+					"inline",
+					"cards"
+				],
 				"default": "inline",
+				"env": "AGY_NATIVE_STEPS",
 				"description": "How agy native ACP tool steps render: inline (in thinking stream) or cards (JSX cards)"
 			},
 			"approvalsGateMode": {
-				"type": "string",
+				"type": "enum",
+				"values": [
+					"auto",
+					"dedicated",
+					"off"
+				],
 				"default": "auto",
+				"env": "AGY_APPROVALS_GATE_MODE",
 				"description": "Approval gate activation mode: auto, dedicated, or off"
 			},
 			"approvalsMode": {
-				"type": "string",
+				"type": "enum",
+				"values": [
+					"inherit",
+					"ask",
+					"allow",
+					"deny"
+				],
 				"default": "inherit",
+				"env": "AGY_APPROVALS_MODE",
 				"description": "Approval decision mode: inherit (follow OMP settings), ask, allow, or deny"
 			},
 			"digest": {
 				"type": "boolean",
 				"default": true,
+				"env": "AGY_DIGEST",
 				"description": "Include self-gating context digest of OMP-side turns and summaries"
 			},
 			"handoff": {
-				"type": "string",
+				"type": "enum",
+				"values": [
+					"digest",
+					"sync"
+				],
 				"default": "digest",
+				"env": "AGY_HANDOFF",
 				"description": "Cross-provider context handoff mode: digest (G1 incremental summary) or sync (full history within budget)"
 			},
 			"systemPrompt": {
 				"type": "boolean",
 				"default": true,
+				"env": "AGY_SYSTEM_PROMPT",
 				"description": "Forward relevant OMP system prompt blocks (rules, skills, append prompt) to agy"
 			},
 			"askTool": {
 				"type": "boolean",
 				"default": true,
+				"env": "AGY_ASK_TOOL",
 				"description": "Register the AskAntigravity one-shot delegation tool"
 			},
 			"webTools": {
 				"type": "boolean",
 				"default": false,
+				"env": "AGY_WEB_TOOLS",
 				"description": "Register opt-in agy_web_search and agy_read_url tools for non-Antigravity models"
 			},
 			"backgroundWatch": {
 				"type": "boolean",
 				"default": true,
+				"env": "AGY_BACKGROUND_WATCH",
 				"description": "Watch agy native background tasks and wake the model when they finish"
 			},
 			"leanAgent": {
 				"type": "boolean",
 				"default": false,
+				"env": "AGY_LEAN_AGENT",
 				"description": "Run ACP with the lean bridged agent prompt"
 			},
 			"readOnly": {
 				"type": "boolean",
 				"default": false,
+				"env": "AGY_READ_ONLY",
 				"description": "Deny mutating agy native actions"
 			},
 			"turnTimeoutMin": {
 				"type": "number",
 				"default": 15,
+				"env": "AGY_TURN_TIMEOUT_MIN",
 				"description": "Overall turn timeout in minutes (paused while parked on OMP tool calls)"
 			},
 			"inactivityTimeoutMin": {
 				"type": "number",
 				"default": 5,
+				"env": "AGY_INACTIVITY_TIMEOUT_MIN",
 				"description": "Idle stall timeout in minutes (paused while parked on OMP tool calls)"
 			},
 			"acpSessionTimeoutMs": {
 				"type": "number",
 				"default": 30000,
+				"env": "AGY_ACP_SESSION_TIMEOUT_MS",
 				"description": "Timeout in milliseconds for ACP session/new and session/load RPCs"
 			},
 			"acpUsageEstimate": {
-				"type": "string",
+				"type": "enum",
+				"values": [
+					"estimate",
+					"off"
+				],
 				"default": "estimate",
+				"env": "AGY_USAGE_ESTIMATE",
 				"description": "Usage fallback when ACP omits exact counts: estimate or off"
 			},
 			"defaultModel": {
 				"type": "string",
 				"default": "gemini-4-hydrogen",
+				"env": "AGY_DEFAULT_MODEL",
 				"description": "Default model for AskAntigravity"
 			},
 			"defaultThinking": {
-				"type": "string",
+				"type": "enum",
+				"values": [
+					"minimal",
+					"low",
+					"medium",
+					"high",
+					"xhigh"
+				],
 				"default": "medium",
+				"env": "AGY_DEFAULT_THINKING",
 				"description": "Default thinking effort for AskAntigravity: minimal, low, medium, high, or xhigh"
+			},
+			"debug": {
+				"type": "boolean",
+				"default": false,
+				"env": "AGY_DEBUG",
+				"description": "Send debug-level bridge events to the omp log and keep every level in the daily support logs"
 			}
 		}
 	},

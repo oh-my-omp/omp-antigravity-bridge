@@ -522,7 +522,7 @@ describe("antigravity bridge extension integration", () => {
 		await mainHarness.emitSessionShutdown(mainCtx);
 	});
 
-	test("handles /agy status, /agy clear, /agy tools, and /agy steps via the registered command handler", async () => {
+	test("handles /agy status, /agy clear, /agy subagents, /agy logs, and /agy tools visibility via the registered command handler", async () => {
 		const agentDir = makeTempDir("agy-ext-cmd-agent-");
 		const sessionCwd = makeTempDir("agy-ext-cmd-cwd-");
 		const store = new SessionStore({ agentDir, debounceMs: 0 });
@@ -554,23 +554,12 @@ describe("antigravity bridge extension integration", () => {
 		expect(notifications.at(-1)).toContain("bridge:     all");
 		expect(notifications.at(-1)).toContain("steps:      inline");
 
-		await agy("tools mcp", ctx);
-		expect(notifications.at(-1)).toContain("mcp");
-
-		await agy("steps cards", ctx);
-		expect(notifications.at(-1)).toContain("cards");
-
 		await agy("clear", ctx);
 		expect(notifications.at(-1)).toContain("2");
 		expect(store.size).toBe(0);
 
 		await agy("status", ctx);
 		expect(notifications.at(-1)).toContain("sessions:   0");
-		expect(notifications.at(-1)).toContain("bridge:     mcp");
-		expect(notifications.at(-1)).toContain("steps:      cards");
-
-		await agy("handoff sync", ctx);
-		expect(notifications.at(-1)).toContain("sync");
 
 		await agy("subagents", ctx);
 		expect(notifications.at(-1)).toBeDefined();
