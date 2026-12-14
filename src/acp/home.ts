@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { getAgentDir } from "@oh-my-pi/pi-utils";
 import type { LeanAgentSpec } from "../contracts.ts";
 
 const PI_BRIDGE_KEY = /^pi-bridge(?:-\d+)?$/;
@@ -51,11 +52,7 @@ export function isPidAlive(pid: number): boolean {
 	}
 }
 
-export function defaultAgentDir(): string {
-	return process.env.OMP_AGENT_DIR || process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".omp", "agent");
-}
-
-export function acpHomeStagingDir(agentDir: string = defaultAgentDir()): string {
+export function acpHomeStagingDir(agentDir: string = getAgentDir()): string {
 	return path.join(agentDir, "antigravity-bridge", "acp-homes");
 }
 

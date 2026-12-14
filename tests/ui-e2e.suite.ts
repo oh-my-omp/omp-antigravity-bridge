@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "@oh-my-pi/omptype/zod";
+import { getPluginsLockfile } from "@oh-my-pi/pi-utils";
 import {
 	type CommonVerifyContext,
 	defineUiE2eSuite,
@@ -71,7 +72,13 @@ const QUOTA_LINE = `75% ${AGY_SIM_QUOTA_BUCKET}`;
 const QUOTA_RESET = new RegExp(`75% ${AGY_SIM_QUOTA_BUCKET} · resets \\d\\d:\\d\\d(?: on \\d+ \\w+)?`);
 const DOCTOR_VERSION = `agy version: ok (${AGY_SIM_VERSION})`;
 
+const STEPS_SAVED = "Native steps mode set to cards.";
+const HANDOFF_SHADOWED = "handoff stays digest.";
+
 const wireMessageSchema = z.object({ role: z.string() });
+const lockfileSchema = z.object({ settings: z.record(z.string(), z.record(z.string(), z.unknown())) });
+
+let settingsHome: string | undefined;
 
 function shellQuote(value: string): string {
 	return `'${value.replaceAll("'", `'\\''`)}'`;
@@ -552,6 +559,35 @@ export default defineUiE2eSuite({
 			async assertTern({ screen }) {
 				assertQuotaResetOnce((await shown(screen, ".sf-text", QUOTA_LINE)).tree.text, "Tern");
 				await shown(screen, ".sf-text", DOCTOR_VERSION);
+			},
+		},
+		{
+			id: "agy-command-settings-saved",
+			covers: [{ kind: "command", file: "src/view/command.ts", name: "agy" }],
+			pluginSettings: { [PLUGIN]: { handoff: "digest" } },
+			async fixture(context) {
+				settingsHome = context.homeDir;
+				return agyFixture({ turns: [] })(context);
+			},
+			provider: { kind: "by-model", turns: {} },
+			steps: [
+				{ kind: "type", text: "/agy steps cards" },
+				{ kind: "key", combo: "Enter" },
+				{ kind: "expect-text", text: STEPS_SAVED },
+				{ kind: "type", text: "/agy handoff sync" },
+				{ kind: "key", combo: "Enter" },
+				{ kind: "expect-text", text: HANDOFF_SHADOWED },
+			],
+			activationMarkers: [STEPS_SAVED, HANDOFF_SHADOWED],
+			async assertCommon(ctx) {
+				assert.equal(ctx.requests.length, 0, "the /agy command reached the model");
+				assert.ok(settingsHome !== undefined, "the scenario fixture did not run");
+				const lockfile = lockfileSchema.parse(JSON.parse(await readFile(getPluginsLockfile(settingsHome), "utf8")));
+				assert.deepEqual(
+					lockfile.settings[PLUGIN],
+					{ nativeSteps: "cards", handoff: "sync" },
+					"the /agy toggles did not land in omp's global plugin settings",
+				);
 			},
 		},
 	],

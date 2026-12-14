@@ -1,4 +1,7 @@
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { getPluginSettings } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
+import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/manager";
+import manifest from "../../package.json";
 import type {
 	ApprovalGateMode,
 	ApprovalModeChoice,
@@ -10,35 +13,26 @@ import type {
 	UsageEstimateMode,
 } from "../contracts.ts";
 
-export const PLUGIN_ID = "omp-antigravity-bridge";
+export const PLUGIN_ID = manifest.name;
 
-export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
-	binary: "",
-	bridgeTools: "all",
-	nativeSteps: "inline",
-	approvalsGateMode: "auto",
-	approvalsMode: "inherit",
-	digest: true,
-	handoff: "digest",
-	systemPrompt: true,
-	askTool: true,
-	webTools: false,
-	backgroundWatch: true,
-	leanAgent: false,
-	readOnly: false,
-	turnTimeoutMin: 15,
-	inactivityTimeoutMin: 5,
-	acpSessionTimeoutMs: 30_000,
-	acpUsageEstimate: "estimate",
-	defaultModel: "gemini-4-hydrogen",
-	defaultThinking: "medium",
-	debug: false,
-};
+type SettingKey = keyof BridgeSettings;
+type DeclaredSetting = { readonly env: string; readonly default: unknown };
+type Parser<T> = (value: unknown) => T | undefined;
+type PickSetting = <K extends SettingKey>(key: K, parse: Parser<BridgeSettings[K]>) => BridgeSettings[K];
+type Env = Readonly<Record<string, string | undefined>>;
+type RawSettings = Readonly<Record<string, unknown>>;
+type SettingsReader = (pluginName: string, cwd: string) => Promise<RawSettings>;
+type SettingsLogger = Pick<ExtensionAPI["logger"], "warn">;
 
-function parseString(value: unknown): string | undefined {
-	if (typeof value !== "string") return undefined;
-	const trimmed = value.trim();
-	return trimmed.length > 0 ? trimmed : undefined;
+const DECLARED: Readonly<Record<SettingKey, DeclaredSetting>> = manifest.omp.settings;
+
+function parseText(value: unknown): string | undefined {
+	return typeof value === "string" ? value.trim() : undefined;
+}
+
+function parseNonEmptyText(value: unknown): string | undefined {
+	const text = parseText(value);
+	return text ? text : undefined;
 }
 
 function parseBool(value: unknown): boolean | undefined {
@@ -63,10 +57,12 @@ function parsePositiveNumber(value: unknown): number | undefined {
 	return undefined;
 }
 
-function parseEnum<T extends string>(value: unknown, allowed: readonly T[]): T | undefined {
-	if (typeof value !== "string") return undefined;
-	const lowered = value.trim().toLowerCase();
-	return allowed.find((item) => item === lowered);
+function enumOf<T extends string>(allowed: readonly T[]): Parser<T> {
+	return (value) => {
+		if (typeof value !== "string") return undefined;
+		const lowered = value.trim().toLowerCase();
+		return allowed.find((item) => item === lowered);
+	};
 }
 
 const BRIDGE_TOOLS_MODES: readonly BridgeToolsMode[] = ["all", "codemode", "mcp", "none"];
@@ -77,105 +73,89 @@ const USAGE_ESTIMATE_MODES: readonly UsageEstimateMode[] = ["estimate", "off"];
 const HANDOFF_MODES: readonly HandoffMode[] = ["digest", "sync"];
 const THINKING_TIERS: readonly ThinkingTier[] = ["minimal", "low", "medium", "high", "xhigh"];
 
-export function resolveBridgeSettings(
-	rawPluginSettings: Readonly<Record<string, unknown>> = {},
-	env: Readonly<Record<string, string | undefined>> = process.env,
-): BridgeSettings {
-	const raw = rawPluginSettings;
+function settingsFrom(pick: PickSetting): BridgeSettings {
 	return {
-		binary: parseString(env.AGY_BIN) ?? parseString(raw.binary) ?? DEFAULT_BRIDGE_SETTINGS.binary,
-		bridgeTools:
-			parseEnum(env.AGY_BRIDGE_TOOLS, BRIDGE_TOOLS_MODES) ??
-			parseEnum(raw.bridgeTools, BRIDGE_TOOLS_MODES) ??
-			DEFAULT_BRIDGE_SETTINGS.bridgeTools,
-		nativeSteps:
-			parseEnum(env.AGY_NATIVE_STEPS, NATIVE_STEPS_MODES) ??
-			parseEnum(raw.nativeSteps, NATIVE_STEPS_MODES) ??
-			DEFAULT_BRIDGE_SETTINGS.nativeSteps,
-		approvalsGateMode:
-			parseEnum(env.AGY_APPROVALS_GATE_MODE, APPROVAL_GATE_MODES) ??
-			parseEnum(raw.approvalsGateMode, APPROVAL_GATE_MODES) ??
-			DEFAULT_BRIDGE_SETTINGS.approvalsGateMode,
-		approvalsMode:
-			parseEnum(env.AGY_APPROVALS_MODE, APPROVAL_MODE_CHOICES) ??
-			parseEnum(raw.approvalsMode, APPROVAL_MODE_CHOICES) ??
-			DEFAULT_BRIDGE_SETTINGS.approvalsMode,
-		digest: parseBool(env.AGY_DIGEST) ?? parseBool(raw.digest) ?? DEFAULT_BRIDGE_SETTINGS.digest,
-		handoff: parseEnum(env.AGY_HANDOFF, HANDOFF_MODES) ?? parseEnum(raw.handoff, HANDOFF_MODES) ?? DEFAULT_BRIDGE_SETTINGS.handoff,
-		systemPrompt: parseBool(env.AGY_SYSTEM_PROMPT) ?? parseBool(raw.systemPrompt) ?? DEFAULT_BRIDGE_SETTINGS.systemPrompt,
-		askTool: parseBool(env.AGY_ASK_TOOL) ?? parseBool(raw.askTool) ?? DEFAULT_BRIDGE_SETTINGS.askTool,
-		webTools: parseBool(env.AGY_WEB_TOOLS) ?? parseBool(raw.webTools) ?? DEFAULT_BRIDGE_SETTINGS.webTools,
-		backgroundWatch: parseBool(env.AGY_BACKGROUND_WATCH) ?? parseBool(raw.backgroundWatch) ?? DEFAULT_BRIDGE_SETTINGS.backgroundWatch,
-		leanAgent: parseBool(env.AGY_LEAN_AGENT) ?? parseBool(raw.leanAgent) ?? DEFAULT_BRIDGE_SETTINGS.leanAgent,
-		readOnly: parseBool(env.AGY_READ_ONLY) ?? parseBool(raw.readOnly) ?? DEFAULT_BRIDGE_SETTINGS.readOnly,
-		turnTimeoutMin:
-			parsePositiveNumber(env.AGY_TURN_TIMEOUT_MIN) ?? parsePositiveNumber(raw.turnTimeoutMin) ?? DEFAULT_BRIDGE_SETTINGS.turnTimeoutMin,
-		inactivityTimeoutMin:
-			parsePositiveNumber(env.AGY_INACTIVITY_TIMEOUT_MIN) ??
-			parsePositiveNumber(raw.inactivityTimeoutMin) ??
-			DEFAULT_BRIDGE_SETTINGS.inactivityTimeoutMin,
-		acpSessionTimeoutMs:
-			parsePositiveNumber(env.AGY_ACP_SESSION_TIMEOUT_MS) ??
-			parsePositiveNumber(raw.acpSessionTimeoutMs) ??
-			DEFAULT_BRIDGE_SETTINGS.acpSessionTimeoutMs,
-		acpUsageEstimate:
-			parseEnum(env.AGY_USAGE_ESTIMATE, USAGE_ESTIMATE_MODES) ??
-			parseEnum(raw.acpUsageEstimate, USAGE_ESTIMATE_MODES) ??
-			DEFAULT_BRIDGE_SETTINGS.acpUsageEstimate,
-		defaultModel: parseString(env.AGY_DEFAULT_MODEL) ?? parseString(raw.defaultModel) ?? DEFAULT_BRIDGE_SETTINGS.defaultModel,
-		defaultThinking:
-			parseEnum(env.AGY_DEFAULT_THINKING, THINKING_TIERS) ??
-			parseEnum(raw.defaultThinking, THINKING_TIERS) ??
-			DEFAULT_BRIDGE_SETTINGS.defaultThinking,
-		debug: parseBool(env.AGY_DEBUG) ?? parseBool(raw.debug) ?? DEFAULT_BRIDGE_SETTINGS.debug,
+		binary: pick("binary", parseText),
+		bridgeTools: pick("bridgeTools", enumOf(BRIDGE_TOOLS_MODES)),
+		nativeSteps: pick("nativeSteps", enumOf(NATIVE_STEPS_MODES)),
+		approvalsGateMode: pick("approvalsGateMode", enumOf(APPROVAL_GATE_MODES)),
+		approvalsMode: pick("approvalsMode", enumOf(APPROVAL_MODE_CHOICES)),
+		digest: pick("digest", parseBool),
+		handoff: pick("handoff", enumOf(HANDOFF_MODES)),
+		systemPrompt: pick("systemPrompt", parseBool),
+		askTool: pick("askTool", parseBool),
+		webTools: pick("webTools", parseBool),
+		backgroundWatch: pick("backgroundWatch", parseBool),
+		leanAgent: pick("leanAgent", parseBool),
+		readOnly: pick("readOnly", parseBool),
+		turnTimeoutMin: pick("turnTimeoutMin", parsePositiveNumber),
+		inactivityTimeoutMin: pick("inactivityTimeoutMin", parsePositiveNumber),
+		acpSessionTimeoutMs: pick("acpSessionTimeoutMs", parsePositiveNumber),
+		acpUsageEstimate: pick("acpUsageEstimate", enumOf(USAGE_ESTIMATE_MODES)),
+		defaultModel: pick("defaultModel", parseNonEmptyText),
+		defaultThinking: pick("defaultThinking", enumOf(THINKING_TIERS)),
+		debug: pick("debug", parseBool),
 	};
+}
+
+export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = settingsFrom((key, parse) => {
+	const value = parse(DECLARED[key].default);
+	if (value === undefined) throw new Error(`${PLUGIN_ID}: package.json declares an invalid default for ${key}`);
+	return value;
+});
+
+export type ResolvedBridgeSettings = {
+	readonly settings: BridgeSettings;
+	readonly invalid: readonly string[];
+};
+
+export function resolveBridgeSettings(raw: RawSettings, env: Env): ResolvedBridgeSettings {
+	const invalid: string[] = [];
+	const settings = settingsFrom((key, parse) => {
+		const variable = DECLARED[key].env;
+		const fromEnv = env[variable];
+		if (fromEnv !== undefined && fromEnv.trim() !== "") {
+			const parsed = parse(fromEnv);
+			if (parsed !== undefined) return parsed;
+			invalid.push(variable);
+		}
+		const fromSettings = raw[key];
+		if (fromSettings !== undefined) {
+			const parsed = parse(fromSettings);
+			if (parsed !== undefined) return parsed;
+			invalid.push(key);
+		}
+		return DEFAULT_BRIDGE_SETTINGS[key];
+	});
+	return { settings, invalid };
 }
 
 export async function loadBridgeSettings(
 	cwd: string,
-	env: Readonly<Record<string, string | undefined>> = process.env,
+	env: Env,
+	logger: SettingsLogger,
+	read: SettingsReader = getPluginSettings,
 ): Promise<BridgeSettings> {
-	let raw: Record<string, unknown> = {};
+	let raw: RawSettings = {};
 	try {
-		raw = await getPluginSettings(PLUGIN_ID, cwd);
-	} catch {}
-	return resolveBridgeSettings(raw, env);
+		raw = await read(PLUGIN_ID, cwd);
+	} catch (error) {
+		logger.warn("antigravity-bridge could not read its plugin settings", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+	const { settings, invalid } = resolveBridgeSettings(raw, env);
+	if (invalid.length > 0) logger.warn("antigravity-bridge ignored invalid plugin settings", { keys: invalid });
+	return settings;
 }
 
-export interface BridgeSettingsStore {
-	get(): BridgeSettings;
-	getOverrides(): Readonly<Partial<BridgeSettings>>;
-	setBase(base: BridgeSettings): void;
-	update(patch: Partial<BridgeSettings>): BridgeSettings;
-	resetOverrides(): BridgeSettings;
+export async function saveBridgeSettings(cwd: string, patch: Partial<BridgeSettings>): Promise<void> {
+	const manager = new PluginManager(cwd);
+	for (const [key, value] of Object.entries(patch)) {
+		if (value !== undefined) await manager.setPluginSetting(PLUGIN_ID, key, value);
+	}
 }
 
-export function createBridgeSettingsStore(initial: BridgeSettings = DEFAULT_BRIDGE_SETTINGS): BridgeSettingsStore {
-	let base: BridgeSettings = initial;
-	let overrides: Partial<BridgeSettings> = {};
-	return {
-		get(): BridgeSettings {
-			return { ...base, ...overrides };
-		},
-		getOverrides(): Readonly<Partial<BridgeSettings>> {
-			return { ...overrides };
-		},
-		setBase(nextBase: BridgeSettings): void {
-			base = nextBase;
-		},
-		update(patch: Partial<BridgeSettings>): BridgeSettings {
-			const next: Partial<BridgeSettings> = { ...overrides };
-			for (const [key, value] of Object.entries(patch)) {
-				if (value !== undefined) {
-					Object.assign(next, { [key]: value });
-				}
-			}
-			overrides = next;
-			return { ...base, ...overrides };
-		},
-		resetOverrides(): BridgeSettings {
-			overrides = {};
-			return base;
-		},
-	};
+export function settingEnvVar(key: SettingKey): string {
+	return DECLARED[key].env;
 }

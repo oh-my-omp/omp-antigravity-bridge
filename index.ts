@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
+import { getAgentDir } from "@oh-my-pi/pi-utils";
 import { omompTool } from "./omomp-shared/tool-entry.ts";
 import { AcpDriver } from "./src/acp/driver.ts";
-import { acpHomeStagingDir, canonicalizeStagedHomePath, defaultAgentDir, sweepStagedAgyHomes } from "./src/acp/home.ts";
+import { acpHomeStagingDir, canonicalizeStagedHomePath, sweepStagedAgyHomes } from "./src/acp/home.ts";
 import { createLeanAgentSpec } from "./src/acp/lean-agent.ts";
 import {
 	gateHooksStaged,
@@ -47,7 +48,7 @@ import type {
 import { readHostApprovalPosture, resolveAcpPermissionPolicy, resolveEffectiveGateMode } from "./src/host/approval-settings.ts";
 import { compactOmpUserMessageText, extractContextSystemPrompt } from "./src/host/context.ts";
 import { readDirectTools } from "./src/host/direct-tools.ts";
-import { createBridgeSettingsStore, loadBridgeSettings } from "./src/host/plugin-settings.ts";
+import { loadBridgeSettings, saveBridgeSettings } from "./src/host/plugin-settings.ts";
 import { readPromptAppend } from "./src/host/prompt-append.ts";
 import { listVisibleSkills, readSkillBody } from "./src/host/skills.ts";
 import { buildBridgeCatalogFromHost } from "./src/host/tool-catalog.ts";
@@ -283,17 +284,16 @@ async function runStandaloneWebTurn(binary: string, agentDir: string, request: W
 
 export function createAntigravityBridgeExtension(overrides: AntigravityBridgeOverrides = {}) {
 	return async function antigravityBridgeExtension(pi: ExtensionAPI): Promise<void> {
-		const agentDir = overrides.agentDir ?? defaultAgentDir();
+		const agentDir = overrides.agentDir ?? getAgentDir();
 		const logsDir = defaultLogsDir(agentDir);
-		const loadBaseSettings = async (cwd: string): Promise<BridgeSettings> => {
-			const loaded = await loadBridgeSettings(cwd, process.env);
+		const loadSettings = async (cwd: string): Promise<BridgeSettings> => {
+			const loaded = await loadBridgeSettings(cwd, process.env, pi.logger);
 			return overrides.initialSettings ? { ...loaded, ...overrides.initialSettings } : loaded;
 		};
-		const baseSettings = await loadBaseSettings(process.cwd());
-		const settingsStore = createBridgeSettingsStore(baseSettings);
-		const getSettings = (): BridgeSettings => settingsStore.get();
+		let settings = await loadSettings(process.cwd());
+		const getSettings = (): BridgeSettings => settings;
 		const getBinary = (): string => resolveAgyBinary(getSettings().binary);
-		const dailyLog = createDailyLogger({ dir: logsDir, debug: baseSettings.debug });
+		const dailyLog = createDailyLogger({ dir: logsDir, debug: settings.debug });
 
 		let activeUi: ExtensionUIContext | undefined;
 
@@ -641,7 +641,11 @@ export function createAntigravityBridgeExtension(overrides: AntigravityBridgeOve
 
 		registerAgyCommand(pi, {
 			getSettings,
-			updateSettings: (patch) => settingsStore.update(patch),
+			updateSettings: async (patch) => {
+				await saveBridgeSettings(currentCwd, patch);
+				settings = await loadSettings(currentCwd);
+				return settings;
+			},
 			getSnapshot: () => acpDriver.snapshot(),
 			getBoundSessionCount: () => store.size,
 			getMcpPort: () => mcpHandle?.port,
@@ -811,11 +815,7 @@ export function createAntigravityBridgeExtension(overrides: AntigravityBridgeOve
 			if (ctx.hasUI) activeUi = ctx.ui;
 			modelChanges.baseline(ctx.model);
 
-			try {
-				settingsStore.setBase(await loadBaseSettings(currentCwd));
-			} catch (err) {
-				log("settings-load-failed", { error: err instanceof Error ? err.message : String(err) }, "warn");
-			}
+			settings = await loadSettings(currentCwd);
 
 			rearmBackgroundWatchesFromSession(ctx);
 

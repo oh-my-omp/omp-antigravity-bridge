@@ -1,6 +1,6 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { getAgentDir } from "@oh-my-pi/pi-utils";
 import type { SessionBinding } from "../contracts.ts";
 
 export interface StoredSessionBinding extends SessionBinding {
@@ -23,12 +23,8 @@ type StoreMap = Record<string, StoredSessionBinding>;
 
 const DEFAULT_DEBOUNCE_MS = 50;
 
-function defaultAgentDir(): string {
-	return process.env.OMP_AGENT_DIR || process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".omp", "agent");
-}
-
 export function defaultSessionStorePath(agentDir?: string): string {
-	return path.join(agentDir ?? defaultAgentDir(), "antigravity-bridge", "sessions.json");
+	return path.join(agentDir ?? getAgentDir(), "antigravity-bridge", "sessions.json");
 }
 
 export function makeSessionKey(input: SessionKeyInput): string {

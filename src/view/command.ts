@@ -9,6 +9,7 @@ import type {
 	HandoffMode,
 	NativeStepsMode,
 } from "../contracts.ts";
+import { settingEnvVar } from "../host/plugin-settings.ts";
 
 export const AGY_SUBCOMMANDS = [
 	"status",
@@ -421,7 +422,14 @@ async function handleToolsCommand(
 		return;
 	}
 	const updated = await deps.updateSettings({ bridgeTools: nextMode });
-	showReport(ctx, tr(`Bridge tools mode set to ${updated.bridgeTools}.`, `桥接工具模式已设为 ${updated.bridgeTools}。`), "info", write);
+	reportSaved(
+		ctx,
+		write,
+		"bridgeTools",
+		nextMode,
+		updated,
+		tr(`Bridge tools mode set to ${nextMode}.`, `桥接工具模式已设为 ${nextMode}。`),
+	);
 }
 
 async function handleStepsCommand(
@@ -474,7 +482,14 @@ async function handleStepsCommand(
 		return;
 	}
 	const updated = await deps.updateSettings({ nativeSteps: nextMode });
-	showReport(ctx, tr(`Native steps mode set to ${updated.nativeSteps}.`, `原生步骤模式已设为 ${updated.nativeSteps}。`), "info", write);
+	reportSaved(
+		ctx,
+		write,
+		"nativeSteps",
+		nextMode,
+		updated,
+		tr(`Native steps mode set to ${nextMode}.`, `原生步骤模式已设为 ${nextMode}。`),
+	);
 }
 
 async function handleHandoffCommand(
@@ -527,7 +542,7 @@ async function handleHandoffCommand(
 		return;
 	}
 	const updated = await deps.updateSettings({ handoff: nextMode });
-	showReport(ctx, tr(`Handoff mode set to ${updated.handoff}.`, `交接模式已设为 ${updated.handoff}。`), "info", write);
+	reportSaved(ctx, write, "handoff", nextMode, updated, tr(`Handoff mode set to ${nextMode}.`, `交接模式已设为 ${nextMode}。`));
 }
 
 async function handleBooleanSettingCommand(
@@ -587,8 +602,48 @@ async function handleBooleanSettingCommand(
 		return;
 	}
 	const updated = await deps.updateSettings(key === "webTools" ? { webTools: nextValue } : { backgroundWatch: nextValue });
-	const updatedLabel = updated[key] ? "on" : "off";
-	showReport(ctx, tr(`${enLabel} set to ${updatedLabel}.`, `${zhLabel}已设为 ${updatedLabel}。`), "info", write);
+	reportSaved(ctx, write, key, nextValue, updated, tr(`${enLabel} set to ${onOff(nextValue)}.`, `${zhLabel}已设为 ${onOff(nextValue)}。`));
+}
+
+function onOff(value: boolean): "on" | "off" {
+	return value ? "on" : "off";
+}
+
+function settingLabel(value: BridgeSettings[keyof BridgeSettings]): string {
+	return typeof value === "boolean" ? onOff(value) : String(value);
+}
+
+function reportSaved<K extends keyof BridgeSettings>(
+	ctx: AgyCommandContext,
+	write: (chunk: string) => void,
+	key: K,
+	requested: BridgeSettings[K],
+	updated: BridgeSettings,
+	applied: string,
+): void {
+	if (updated[key] !== requested) {
+		const variable = settingEnvVar(key);
+		const wanted = settingLabel(requested);
+		const effective = settingLabel(updated[key]);
+		showReport(
+			ctx,
+			tr(
+				`Saved ${key} = ${wanted}, but ${variable} or this project's .omp/plugin-overrides.json overrides it: ${key} stays ${effective}.`,
+				`已保存 ${key} = ${wanted}，但 ${variable} 或本项目的 .omp/plugin-overrides.json 覆盖了它：${key} 仍为 ${effective}。`,
+			),
+			"warning",
+			write,
+		);
+		return;
+	}
+	const restart =
+		key === "webTools"
+			? tr(
+					" agy_web_search and agy_read_url follow it when omp next starts.",
+					"agy_web_search 与 agy_read_url 在 omp 下次启动时随之注册或移除。",
+				)
+			: "";
+	showReport(ctx, `${applied}${restart}`, "info", write);
 }
 
 async function handleSettingsToggle(
@@ -614,13 +669,19 @@ async function handleSettingsToggle(
 	if (selected === "handoff") {
 		const nextMode: HandoffMode = settings.handoff === "digest" ? "sync" : "digest";
 		const updated = await deps.updateSettings({ handoff: nextMode });
-		showReport(ctx, tr(`Handoff mode set to ${updated.handoff}.`, `交接模式已设为 ${updated.handoff}。`), "info", write);
+		reportSaved(ctx, write, "handoff", nextMode, updated, tr(`Handoff mode set to ${nextMode}.`, `交接模式已设为 ${nextMode}。`));
 		return true;
 	}
 	const nextBool = !settings[selected];
 	const updated = await deps.updateSettings({ [selected]: nextBool });
-	const stateText = updated[selected] ? "on" : "off";
-	showReport(ctx, tr(`${selected} set to ${stateText}.`, `${selected} 已设为 ${stateText}。`), "info", write);
+	reportSaved(
+		ctx,
+		write,
+		selected,
+		nextBool,
+		updated,
+		tr(`${selected} set to ${onOff(nextBool)}.`, `${selected} 已设为 ${onOff(nextBool)}。`),
+	);
 	return true;
 }
 
