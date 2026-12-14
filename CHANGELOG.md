@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
 ### Added
 
 - Native oh-my-omp Antigravity (`agy acp`) model provider (`antigravity/*`) with full effort/thinking support, live model catalog discovery, `leanAgent` mode, and accurate `usage.contextTokens` tracking.
