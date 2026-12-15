@@ -9,6 +9,7 @@ import { type JSX, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { tr } from "../../omomp-shared/i18n.ts";
 import { omompTool } from "../../omomp-shared/tool-entry.ts";
 import type { BridgeLogFn, BridgeSettings, ThinkingTier, TurnOutcome, TurnStatus } from "../contracts.ts";
+import { describedWithTopics, type ToolTopic, type ToolTopics } from "./topics.ts";
 
 const PREVIEW_MAX_CHARS = 1000;
 const PREVIEW_MAX_LINES = 6;
@@ -21,6 +22,32 @@ export const DIGEST_MODE_INSTRUCTION =
 	"[COMPACT DIGEST] Respond with a concise, structured digest of key findings, file/line references, and decisions instead of pasting full file contents.";
 
 export type AskExecutionMode = "plan" | "accept-edits";
+
+const ASK_TOPICS: readonly ToolTopic[] = [
+	{
+		name: "modes",
+		when: "before choosing plan or accept-edits, or before sharing this conversation with includeContext",
+		body: [
+			"# Plan, accept-edits and shared context",
+			"",
+			"- `accept-edits` lets Antigravity change files in the workspace it runs in. `plan` appends a read-only, review-only guard to the prompt; the guard is an instruction to agy, and the agy CLI does not enforce it.",
+			"- While the bridge's `readOnly` setting is on, only `plan` runs; an `accept-edits` call is refused.",
+			"- `includeContext` exports this omp conversation as markdown to a temporary file in the workspace (the system temp directory if that fails) and tells agy to read it before the task. The file is removed when the run ends. Agy spends tokens reading it, so share the conversation only when the task needs it; otherwise put the needed context into the prompt.",
+		].join("\n"),
+	},
+	{
+		name: "runs",
+		when: "before continuing an earlier conversation or starting a background run",
+		body: [
+			"# Continuation and background runs",
+			"",
+			"- A finished run ends its answer with `[agy conversationId: <id> - pass as conversationId to continue this conversation]`. Pass that id to the next call to continue the same Antigravity conversation; without it every call starts a new one.",
+			"- A foreground run streams progress while it works. A run that fails or is aborted comes back as an error carrying whatever text agy produced.",
+			"- A background run returns at once with `Background run <taskId> started (status=running, …)`. Its answer does not come back to this conversation: when it ends, omp shows the user a notification with its status, conversation id and the first 200 characters of the answer. Background runs are refused in print and json modes.",
+			"- AskAntigravity is refused while this session's own provider is antigravity, since the session already talks to Antigravity.",
+		].join("\n"),
+	},
+];
 
 const thinkingTierSchema = z.enum(["minimal", "low", "medium", "high", "xhigh"]);
 
@@ -45,7 +72,14 @@ export const askAntigravityParameters = z.object({
 		.min(1)
 		.describe("Optional conversationId from a previous AskAntigravity call to continue that conversation.")
 		.optional(),
-	timeoutMinutes: z.number().positive().max(MAX_TIMEOUT_MINUTES).describe("Timeout cap in minutes for this one-shot turn.").optional(),
+	timeoutMinutes: z
+		.number()
+		.positive()
+		.max(MAX_TIMEOUT_MINUTES)
+		.describe(
+			`Timeout cap in minutes for this one-shot turn, at most ${MAX_TIMEOUT_MINUTES}. Defaults to the bridge's turnTimeoutMin setting.`,
+		)
+		.optional(),
 	includeContext: z
 		.boolean()
 		.describe("When true, export current session context to a temporary markdown file and point Antigravity at it.")
@@ -199,14 +233,17 @@ function refusedResult(
 	};
 }
 
-export function buildAskAntigravityToolDefinition(
-	deps: AskAntigravityDeps,
-): ToolDefinition<typeof askAntigravityParameters, AskAntigravityDetails> {
+export type AskAntigravityToolDefinition = ToolDefinition<typeof askAntigravityParameters, AskAntigravityDetails> & ToolTopics;
+
+export function buildAskAntigravityToolDefinition(deps: AskAntigravityDeps): AskAntigravityToolDefinition {
 	return {
 		name: "AskAntigravity",
 		label: "Ask Antigravity",
-		description:
-			"Delegate a self-contained sub-task to Google Antigravity (agy) via ACP. Supports thinking/effort, plan vs accept-edits mode, compact digest output, conversation continuation, optional session context export, and background runs.",
+		...describedWithTopics(
+			"AskAntigravity",
+			"Delegate a self-contained sub-task to Google Antigravity (agy) and get its answer back.",
+			ASK_TOPICS,
+		),
 		parameters: askAntigravityParameters,
 		renderCall(args: AskAntigravityParams, _options: ToolRenderResultOptions, _theme: ExtensionTheme): JSXNode | undefined {
 			const settings = deps.getSettings();
@@ -678,6 +715,6 @@ export function buildAskAntigravityToolDefinition(
 	};
 }
 
-export function createAskAntigravityTool(deps: AskAntigravityDeps): ToolDefinition<typeof askAntigravityParameters, AskAntigravityDetails> {
+export function createAskAntigravityTool(deps: AskAntigravityDeps): AskAntigravityToolDefinition {
 	return omompTool(buildAskAntigravityToolDefinition(deps));
 }
