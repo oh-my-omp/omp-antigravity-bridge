@@ -185,8 +185,7 @@ export function buildApprovalToolDefinition(deps: ApprovalToolDeps): ApprovalToo
 	return {
 		name: OMP_APPROVAL_TOOL_NAME,
 		label: "Antigravity approval",
-		description:
-			"Internal approval round-trip for Antigravity's own tool calls. The bridge issues these calls itself; never call this tool.",
+		description: "Internal approval round-trip for Antigravity's own tool calls; only the bridge calls it, never you.",
 		parameters: APPROVAL_TOOL_PARAMETERS,
 		loadMode: "essential",
 		approval: (args) => resolveApprovalDecision(args, deps.askMode(), deps.hostPolicies),

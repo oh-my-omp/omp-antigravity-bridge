@@ -5,15 +5,30 @@ import { type JSX, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { tr } from "../../omomp-shared/i18n.ts";
 import { omompTool } from "../../omomp-shared/tool-entry.ts";
 import type { BridgeLogFn, BridgeSettings, TurnOutcome, TurnStatus } from "../contracts.ts";
+import { describedWithTopics, type ToolTopic, type ToolTopics } from "./topics.ts";
 
 const MAX_QUERY_CHARS = 2000;
 const DEFAULT_WEB_TIMEOUT_MS = 120_000;
 const PREVIEW_MAX_CHARS = 1000;
 const PREVIEW_MAX_LINES = 6;
 const ALLOWED_NATIVE_WEB_TOOLS: ReadonlySet<string> = new Set(["search_web", "read_url_content"]);
-const QUOTA_NOTE = "Each call runs a one-shot Antigravity turn and consumes your Antigravity quota.";
 
 export type WebGatedTool = "search_web" | "read_url_content";
+
+function verificationTopic(tool: "agy_web_search" | "agy_read_url", gatedTool: WebGatedTool): ToolTopic {
+	return {
+		name: "verification",
+		when: "before relying on an answer, or when a call fails as unverified or refused",
+		body: [
+			`# How ${tool} runs and is verified`,
+			"",
+			"- Each call runs a one-shot Antigravity turn with the bridge's default model and consumes your Antigravity quota.",
+			`- Antigravity may use only its native \`search_web\` and \`read_url_content\` tools. The answer is accepted only after a completed \`${gatedTool}\` step was observed; an answer without one fails as unverified, and any other tool use fails the call.`,
+			`- The turn stops after ${DEFAULT_WEB_TIMEOUT_MS / 60_000} minutes, or after the bridge's \`turnTimeoutMin\` if that is shorter.`,
+			`- Use it from sessions whose provider is not Antigravity. While the session's provider is antigravity the call is refused; use native \`${gatedTool}\` there.`,
+		].join("\n"),
+	};
+}
 
 export interface ObservedWebToolStep {
 	readonly name: string;
@@ -71,6 +86,9 @@ export const agyReadUrlParameters = z.object({
 });
 
 export type AgyReadUrlParams = (typeof agyReadUrlParameters)["_output"];
+
+export type AgyWebSearchToolDefinition = ToolDefinition<typeof agyWebSearchParameters, AgyWebToolDetails> & ToolTopics;
+export type AgyReadUrlToolDefinition = ToolDefinition<typeof agyReadUrlParameters, AgyWebToolDetails> & ToolTopics;
 
 export type WebStepVerification =
 	| { readonly ok: true; readonly observedTools: readonly string[] }
@@ -398,11 +416,15 @@ async function executeGatedWebTurn(options: {
 	}
 }
 
-export function buildAgyWebSearchToolDefinition(deps: AgyWebToolsDeps): ToolDefinition<typeof agyWebSearchParameters, AgyWebToolDetails> {
+export function buildAgyWebSearchToolDefinition(deps: AgyWebToolsDeps): AgyWebSearchToolDefinition {
 	return {
 		name: "agy_web_search",
 		label: "Antigravity Web Search",
-		description: `Search the live web via Google Antigravity. Returns a concise cited answer verified against an observed search_web step. Use for non-Antigravity sessions when current web information is needed. ${QUOTA_NOTE}`,
+		...describedWithTopics(
+			"agy_web_search",
+			"Search the live web through Google Antigravity for a cited answer when you need current info.",
+			[verificationTopic("agy_web_search", "search_web")],
+		),
 		parameters: agyWebSearchParameters,
 		renderCall(args: AgyWebSearchParams, _options: ToolRenderResultOptions, _theme: ExtensionTheme): JSXNode | undefined {
 			const tags: string[] = [];
@@ -491,15 +513,17 @@ export function buildAgyWebSearchToolDefinition(deps: AgyWebToolsDeps): ToolDefi
 	};
 }
 
-export function createAgyWebSearchTool(deps: AgyWebToolsDeps): ToolDefinition<typeof agyWebSearchParameters, AgyWebToolDetails> {
+export function createAgyWebSearchTool(deps: AgyWebToolsDeps): AgyWebSearchToolDefinition {
 	return omompTool(buildAgyWebSearchToolDefinition(deps));
 }
 
-export function buildAgyReadUrlToolDefinition(deps: AgyWebToolsDeps): ToolDefinition<typeof agyReadUrlParameters, AgyWebToolDetails> {
+export function buildAgyReadUrlToolDefinition(deps: AgyWebToolsDeps): AgyReadUrlToolDefinition {
 	return {
 		name: "agy_read_url",
 		label: "Antigravity Read URL",
-		description: `Fetch and read a public http(s) URL via Google Antigravity, verified against an observed read_url_content step. Use for non-Antigravity sessions when you need a page's main text. ${QUOTA_NOTE}`,
+		...describedWithTopics("agy_read_url", "Read a public http(s) page's main text through Google Antigravity.", [
+			verificationTopic("agy_read_url", "read_url_content"),
+		]),
 		parameters: agyReadUrlParameters,
 		renderCall(args: AgyReadUrlParams, _options: ToolRenderResultOptions, _theme: ExtensionTheme): JSXNode | undefined {
 			const focus = args.focus?.trim();
@@ -591,6 +615,6 @@ export function buildAgyReadUrlToolDefinition(deps: AgyWebToolsDeps): ToolDefini
 	};
 }
 
-export function createAgyReadUrlTool(deps: AgyWebToolsDeps): ToolDefinition<typeof agyReadUrlParameters, AgyWebToolDetails> {
+export function createAgyReadUrlTool(deps: AgyWebToolsDeps): AgyReadUrlToolDefinition {
 	return omompTool(buildAgyReadUrlToolDefinition(deps));
 }

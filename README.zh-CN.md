@@ -11,6 +11,7 @@
 - **后台任务监听唤醒（`backgroundWatch`）**：监控 `agy` 原生后台任务日志并在任务结束后自动唤醒模型，支持跨 `/reload` 与 `/resume` 续接。
 - **原生 JSX 渲染**：支持将 `agy` 原生工具步骤以内联思考流（`inline`）或原生 JSX 卡片（`cards`）形式展示，并提供底部实时 ACP 用量估算状态。
 - **委托与网页工具**：完整参数版 `AskAntigravity`（`mode`、`effort`、`digest`、`includeContext`、`background`），以及默认关闭、严格校验原生步骤的 `agy_web_search` / `agy_read_url`。
+- **工具帮助 topic（`help://`）**：功能：每个工具的说明只保留一句用途和一份 topic 索引，其余调用指引作为 topic 由模型按需读取。时机：调用前按需读取——选择 `plan` 或 `accept-edits`、或要用 `includeContext` 共享对话前读 `help://AskAntigravity/modes`；续接已有对话或发起后台运行前读 `help://AskAntigravity/runs`；依赖回答前、或调用因未验证或被拒而失败后读 `help://agy_web_search/verification` 与 `help://agy_read_url/verification`。实例：`help://agy_web_search/verification` 写明只有观察到已完成的 `search_web` 步骤才接受回答，且会话提供方是 antigravity 时调用会被拒绝。
 - **`/agy` 命令**：内置健康诊断、状态查看、子代理花名册、每日日志、配额、账号、产物、任务、工具可见性与交互式设置菜单。
 
 ## 前置条件

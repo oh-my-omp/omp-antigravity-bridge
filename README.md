@@ -11,6 +11,7 @@ Native `oh-my-omp` (`omp`) extension that bridges Google Antigravity (`agy acp`)
 - **Background task wake (`backgroundWatch`)**: Watches `agy` native background task logs and wakes the model when tasks settle, surviving `/reload` and `/resume`.
 - **Native JSX rendering**: Displays `agy` native tool steps inline in thinking (`inline`) or as native JSX cards (`cards`), plus live ACP footer usage estimates.
 - **Delegation & web tools**: `AskAntigravity` (`mode`, `effort`, `digest`, `includeContext`, `background`) and opt-in `agy_web_search` / `agy_read_url` with strict native tool verification.
+- **Tool help topics (`help://`)**: Does: keeps each tool description to one short sentence plus a topic index, and serves the rest of the guidance as topics the model reads on demand. When: before a call that needs it — `help://AskAntigravity/modes` before choosing `plan` or `accept-edits` or sharing the conversation with `includeContext`; `help://AskAntigravity/runs` before continuing a conversation or starting a background run; `help://agy_web_search/verification` and `help://agy_read_url/verification` before relying on an answer or after a call fails as unverified or refused. Example: `help://agy_web_search/verification` states that the answer is accepted only after a completed `search_web` step was observed, and that the call is refused while the session's provider is antigravity.
 - **`/agy` command**: Diagnostics, status, subagent roster, daily logs, quota, account, artifacts, tasks, tool visibility, and interactive settings.
 
 ## Prerequisites
