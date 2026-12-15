@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Updated the shared copy of `tool-entry.ts` to oh-my-omp/shared@cdfac9e.
 - Changed tool descriptions to one short purpose sentence plus a topic index
 
 ## [0.2.1] - 2026-12-15
