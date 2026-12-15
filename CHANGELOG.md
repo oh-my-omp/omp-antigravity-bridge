@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-15
+
 ### Changed
 
 - Settings are declared in `package.json` with their `enum` choices and `AGY_*` variables, `debug` included, so `omp plugin config` lists and validates them.
