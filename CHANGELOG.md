@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Updated the shared copy of `host-stub.ts` to oh-my-omp/shared@781c9e3.
 - Updated the shared copy of `tool-entry.ts` to oh-my-omp/shared@cdfac9e.
 - Changed tool descriptions to one short purpose sentence plus a topic index
 
