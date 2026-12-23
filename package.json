@@ -1,6 +1,6 @@
 {
 	"name": "omp-antigravity-bridge",
-	"version": "0.2.1",
+	"version": "0.3.0",
 	"description": "Native oh-my-omp Antigravity (agy ACP) model provider, MCP tool bridge, approval gate, and JSX UI.",
 	"type": "module",
 	"license": "MIT",

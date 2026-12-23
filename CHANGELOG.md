@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 
 - Added `help://` topics for AskAntigravity, agy_web_search, and agy_read_url with on-demand usage guidance
