@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the shared copy of `tool-entry.ts` to oh-my-omp/shared@b91d813.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
