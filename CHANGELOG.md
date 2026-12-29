@@ -19,7 +19,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- `AskAntigravity` and `AskOmp` now tell the calling model to state the current facts with sources, what is wanted, what follows from the answer, the options with their gains and costs, and the risks.
+- `AskAntigravity` and `AskOmp` now tell the calling model to state the current facts with sources, what is wanted, what depends on the answer, the risks and its own doubts, without options, a preferred answer or a leading question.
 - Updated the shared copy of `host-stub.ts` to oh-my-omp/shared@c96d107.
 
 ## [0.3.2] - 2026-12-26
