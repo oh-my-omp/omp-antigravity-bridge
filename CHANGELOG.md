@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
 ### Breaking Changes
 
 - Removed agy's access to `omp` tools and skills, with the `bridgeTools` and `leanAgent` settings and `direct-tools.txt`.

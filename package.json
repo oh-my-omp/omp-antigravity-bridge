@@ -1,6 +1,6 @@
 {
 	"name": "omp-antigravity-bridge",
-	"version": "0.3.2",
+	"version": "0.4.0",
 	"description": "Antigravity (agy) in omp: a model provider, the agy subagent with two-way messages, AskAntigravity, and AskOmp for agy.",
 	"type": "module",
 	"license": "MIT",
