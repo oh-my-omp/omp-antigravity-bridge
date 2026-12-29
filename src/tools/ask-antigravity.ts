@@ -8,6 +8,7 @@ import type { ExtensionContext, ExtensionTheme, ToolDefinition, ToolRenderResult
 import { type JSX, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { tr } from "../../omomp-shared/i18n.ts";
 import { omompTool } from "../../omomp-shared/tool-entry.ts";
+import { ASK_PROMPT_DESCRIPTION } from "../ask-prompt.ts";
 import type { BridgeLogFn, BridgeSettings, ThinkingTier, TurnOutcome, TurnStatus } from "../contracts.ts";
 import { describedWithTopics, type ToolTopic, type ToolTopics } from "./topics.ts";
 
@@ -51,7 +52,7 @@ const ASK_TOPICS: readonly ToolTopic[] = [
 const thinkingTierSchema = z.enum(["minimal", "low", "medium", "high", "xhigh"]);
 
 export const askAntigravityParameters = z.object({
-	prompt: z.string().min(1).describe("Self-contained task description for Antigravity (agy). Include all needed context."),
+	prompt: z.string().min(1).describe(ASK_PROMPT_DESCRIPTION),
 	cwd: z.string().min(1).describe("Absolute workspace path agy runs in. Defaults to current project root.").optional(),
 	model: z.string().min(1).describe("Model alias or exact id. Omit for the configured default.").optional(),
 	thinking: thinkingTierSchema.describe("Thinking effort tier for Antigravity. Omit for the configured default.").optional(),

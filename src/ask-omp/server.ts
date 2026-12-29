@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { ASK_PROMPT_DESCRIPTION } from "../ask-prompt.ts";
 
 const WAIT_MS = 150_000;
 const STDERR_TAIL_CHARS = 4_000;
@@ -23,7 +24,7 @@ const TOOLS = [
 		inputSchema: {
 			type: "object" as const,
 			properties: {
-				prompt: { type: "string", description: "The complete question or task, with all context omp needs." },
+				prompt: { type: "string", description: ASK_PROMPT_DESCRIPTION },
 				model: { type: "string", description: "omp model to use, e.g. `anthropic/claude-haiku-5-5`. Omit for omp's default." },
 				conversation: {
 					type: "string",
