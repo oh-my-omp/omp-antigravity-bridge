@@ -1,91 +1,76 @@
 # omp-antigravity-bridge
 
-Native `oh-my-omp` (`omp`) extension that bridges Google Antigravity (`agy acp`) as a first-class model provider, MCP tool host, background task watcher, and one-shot delegation target.
+English | [简体中文](README.zh-CN.md)
 
-## Features
+Connects Google Antigravity (`agy`) and `omp`: `agy` works as an `omp` subagent or as the model of a session, the two exchange messages, and each can ask the other for help. Neither side gets the other's native tools.
 
-- **Native `antigravity` provider**: Runs persistent `agy acp` sessions for Antigravity-hosted models with effort tiers, session reuse, live model discovery, `leanAgent` mode, and accurate `usage.contextTokens` tracking.
-- **MCP tool bridge**: Exposes `omp` tools and skills (`activate_skill`) to `agy` over a local Streamable HTTP MCP server (`all`, `codemode`, `mcp`, or `none`), with slow-call escalation (`bridge_poll_result`), per-session tool hiding, and optional `direct-tools.txt` overrides.
-- **Fail-closed approval gate (`antigravity_native_approval`)**: Merges a fail-closed `PreToolUse` hook into each private ACP home and routes mutating `agy` native actions through `omp`'s `tools.approvalMode`, `tools.approval`, and `tools.restrictedFolders` policies.
-- **Context handoff (`digest` & `sync`)**: Supports self-gating G1 incremental digests and full `sync` history handoff with 96 KB text / 3 MiB image budgeting, automatic compaction rotation, `prompt-append.md`, and mid-session model-switch notices.
-- **Background task wake (`backgroundWatch`)**: Watches `agy` native background task logs and wakes the model when tasks settle, surviving `/reload` and `/resume`.
-- **Native JSX rendering**: Displays `agy` native tool steps inline in thinking (`inline`) or as native JSX cards (`cards`), plus live ACP footer usage estimates.
-- **Delegation & web tools**: `AskAntigravity` (`mode`, `effort`, `digest`, `includeContext`, `background`) and opt-in `agy_web_search` / `agy_read_url` with strict native tool verification.
-- **Tool help topics (`help://`)**: Does: keeps each tool description to one short sentence plus a topic index, and serves the rest of the guidance as topics the model reads on demand. When: before a call that needs it — `help://AskAntigravity/modes` before choosing `plan` or `accept-edits` or sharing the conversation with `includeContext`; `help://AskAntigravity/runs` before continuing a conversation or starting a background run; `help://agy_web_search/verification` and `help://agy_read_url/verification` before relying on an answer or after a call fails as unverified or refused. Example: `help://agy_web_search/verification` states that the answer is accepted only after a completed `search_web` step was observed, and that the call is refused while the session's provider is antigravity.
-- **`/agy` command**: Diagnostics, status, subagent roster, daily logs, quota, account, artifacts, tasks, tool visibility, and interactive settings.
+## Mechanisms
 
-## Prerequisites
+**agy as a subagent**
 
-- [`omp`](https://github.com/oh-my-omp) (`oh-my-omp`)
-- `agy` CLI `>= 1.5.3`
-- An active Google sign-in in `agy`:
+- **The `agy` agent** — Does: adds an agent named `agy` that runs an assignment on an Antigravity model with agy's own tools and shows up in the Agent Hub like any other subagent. When: `task` or `fork_task` names `agy` as the agent. Example: `task` with `{"name": "AgyOne", "agent": "agy", "task": "…"}`.
+- **Model binding** — Does: takes the model from the `@omp-antigravity-bridge` role and refuses the spawn when that role is unbound or bound to another provider's model. When: before an `agy` subagent starts. Example: `The agy agent has no Antigravity model configured (resolved to: @omp-antigravity-bridge).`
+- **Messages to agy** — Does: puts a message from the agent that started it into agy's running turn, without cancelling what agy is doing; a message to a finished `agy` agent wakes it with its conversation intact. When: an `omp` agent writes to `agent://<id>`. Example: a code word sent while agy runs `sleep 45` is used in the file agy writes afterwards.
+- **Messages from agy (`SendMessage`)** — Does: sends a message from agy to an `omp` agent, and reports an error when it cannot be delivered. When: agy calls `SendMessage` of the `omp` MCP server, which every Antigravity session gets. Example: `{"to": "Main", "message": "READY-41"}`.
+- **Results (`SubmitResult`)** — Does: hands agy's result to the agent that started it when the turn ends. When: agy calls `SubmitResult` in a subagent session. Example: `{"data": {"report": "…"}}` arrives as the result of the `task` call.
 
-```sh
-agy login
-# or: agy acp --login
-agy login --status
-```
+**Asking the other side**
+
+- **`AskAntigravity`** — Does: gives a self-contained task to a separate agy run and returns the answer; `plan` asks agy to review only, `conversationId` continues an earlier run, `includeContext` shares the conversation and `background` returns at once. When: an `omp` model calls it; refused while the session itself runs on an Antigravity model. Example: `help://AskAntigravity/modes` and `help://AskAntigravity/runs` hold the details the model reads before such a call.
+- **`AskOmp`** — Does: an MCP server for agy that starts a separate `omp` process in the workspace and returns its answer; it is not connected to any `omp` session already running. When: agy calls `AskOmp`, and `AskOmpResult` when the answer takes longer than 150 seconds. Example: `{"prompt": "…", "model": "anthropic/claude-haiku-5-5"}`; passing the returned id as `conversation` continues it.
+
+**agy as the session model**
+
+- **The `antigravity` provider** — Does: offers the Antigravity models with their thinking levels in `/model` and keeps one agy conversation per session. When: a session uses an `antigravity/…` model. Example: `omp --model antigravity/gemini-4-hydrogen`.
+- **Context handoff** — Does: gives agy the turns it did not take part in, as a digest (`digest`) or as the history within 96 KB of text and 3 MiB of images (`sync`). When: a session switches to an Antigravity model, or after compaction. Example: `handoff` set to `sync`.
+- **Background task wake** — Does: wakes the model when a background task that agy started has ended, also after `/reload` and `/resume`. When: an agy turn ends with a background task still running. Example: `backgroundWatch` set to `false` turns it off.
+- **agy's steps on screen** — Does: shows the tools agy uses in the thinking text (`inline`) or as cards (`cards`), with an estimate of token use in the footer. When: agy uses a tool. Example: ``✓ run_command `sleep 45` ``.
+
+## Permissions
+
+agy's permission requests are approved at once, and `AskOmp` runs `omp` with `--approval-mode yolo`. Both sides edit files and run commands without asking.
+
+## Requirements
+
+- [`omp`](https://github.com/oh-my-omp)
+- `agy` 1.5.3 or later, signed in with `agy login`
 
 ## Installation
 
 ```sh
-omp plugin install /path/to/omp-antigravity-bridge
-# or
-omp plugin install git+https://github.com/oh-my-omp/omp-antigravity-bridge.git
+omp plugin install git+https://github.com/oh-my-omp/omp-antigravity-bridge.git#release
+```
+
+To use the `agy` agent, open `/model`, choose "+ New role", name it `omp-antigravity-bridge` and bind it to an `antigravity/…` model.
+
+To give agy `AskOmp`, add the server to agy once; every agy session can then use it:
+
+```sh
+agy mcp add --env BUN_BE_BUN=1 ask-omp -- omp ~/.omp/plugins/node_modules/omp-antigravity-bridge/src/ask-omp/server.ts
 ```
 
 ## Settings
 
-Settings are `omp` plugin settings of `omp-antigravity-bridge`, declared in its `package.json` (`omp.settings`). Set them globally with `omp plugin config set omp-antigravity-bridge <key> <value>` or the `/agy` switches below, per project in `.omp/plugin-overrides.json` (`{"settings": {"omp-antigravity-bridge": {…}}}`), or per process with the `AGY_*` variable, which wins over both. An invalid value is logged as a warning and the next source applies; so is a settings file that cannot be read.
+Change them in `/settings` → Plugins or with `omp plugin config set omp-antigravity-bridge <key> <value>`. A project can override them in `.omp/plugin-overrides.json` (`{"settings": {"omp-antigravity-bridge": {…}}}`), and the environment variable wins over both.
 
-| Setting | Env Var | Type | Default | Description |
-| --- | --- | --- | --- | --- |
-| `binary` | `AGY_BIN` | `string` | `""` | Path to the `agy` binary; empty looks `agy` up on `PATH` |
-| `bridgeTools` | `AGY_BRIDGE_TOOLS` | `enum` | `"all"` | `omp` tools exposed to `agy` via the MCP bridge: `all`, `codemode`, `mcp`, or `none` |
-| `nativeSteps` | `AGY_NATIVE_STEPS` | `enum` | `"inline"` | How `agy` native ACP tool steps render: `inline` (in thinking stream) or `cards` (JSX cards) |
-| `approvalsGateMode` | `AGY_APPROVALS_GATE_MODE` | `enum` | `"auto"` | Approval gate activation mode: `auto`, `dedicated`, or `off` |
-| `approvalsMode` | `AGY_APPROVALS_MODE` | `enum` | `"inherit"` | Approval decision mode: `inherit` (follow `omp` settings), `ask`, `allow`, or `deny` |
-| `digest` | `AGY_DIGEST` | `boolean` | `true` | Include self-gating context digest of `omp`-side turns and summaries |
-| `handoff` | `AGY_HANDOFF` | `enum` | `"digest"` | Cross-provider context handoff mode: `digest` or `sync` |
-| `systemPrompt` | `AGY_SYSTEM_PROMPT` | `boolean` | `true` | Forward relevant `omp` system prompt blocks (rules, skills, append prompt) to `agy` |
-| `askTool` | `AGY_ASK_TOOL` | `boolean` | `true` | Register the `AskAntigravity` one-shot delegation tool |
-| `webTools` | `AGY_WEB_TOOLS` | `boolean` | `false` | Register opt-in `agy_web_search` and `agy_read_url` tools |
-| `backgroundWatch` | `AGY_BACKGROUND_WATCH` | `boolean` | `true` | Watch `agy` native background tasks and wake the model when they finish |
-| `leanAgent` | `AGY_LEAN_AGENT` | `boolean` | `false` | Run ACP with the lean bridged agent prompt |
-| `readOnly` | `AGY_READ_ONLY` | `boolean` | `false` | Deny mutating `agy` native actions |
-| `turnTimeoutMin` | `AGY_TURN_TIMEOUT_MIN` | `number` | `15` | Overall turn timeout in minutes (paused while parked on `omp` tool calls) |
-| `inactivityTimeoutMin` | `AGY_INACTIVITY_TIMEOUT_MIN` | `number` | `5` | Idle stall timeout in minutes (paused while parked on `omp` tool calls) |
-| `acpSessionTimeoutMs` | `AGY_ACP_SESSION_TIMEOUT_MS` | `number` | `30000` | Timeout in milliseconds for ACP `session/new` and `session/load` RPCs |
-| `acpUsageEstimate` | `AGY_USAGE_ESTIMATE` | `enum` | `"estimate"` | Usage fallback and footer estimate display: `estimate` or `off` |
-| `defaultModel` | `AGY_DEFAULT_MODEL` | `string` | `"gemini-4-hydrogen"` | Default model for `AskAntigravity` |
-| `defaultThinking` | `AGY_DEFAULT_THINKING` | `enum` | `"medium"` | Default thinking effort for `AskAntigravity`: `minimal`, `low`, `medium`, `high`, or `xhigh` |
-| `debug` | `AGY_DEBUG` | `boolean` | `false` | Send debug-level bridge events to the `omp` log and keep every level in the daily support logs |
+| Setting | Variable | Default | Description |
+| --- | --- | --- | --- |
+| `binary` | `AGY_BIN` | `""` | Path to `agy`; empty looks it up on `PATH` |
+| `nativeSteps` | `AGY_NATIVE_STEPS` | `inline` | Show agy's steps in the thinking text (`inline`) or as cards (`cards`) |
+| `digest` | `AGY_DIGEST` | `true` | Give agy a digest of turns it did not take part in |
+| `handoff` | `AGY_HANDOFF` | `digest` | Context handoff: `digest` or `sync` |
+| `systemPrompt` | `AGY_SYSTEM_PROMPT` | `true` | Forward `omp`'s rules and appended prompt to agy |
+| `askTool` | `AGY_ASK_TOOL` | `true` | Offer `AskAntigravity`; takes effect at the next start |
+| `backgroundWatch` | `AGY_BACKGROUND_WATCH` | `true` | Wake the model when agy's background tasks end |
+| `turnTimeoutMin` | `AGY_TURN_TIMEOUT_MIN` | `15` | Longest agy turn, in minutes |
+| `inactivityTimeoutMin` | `AGY_INACTIVITY_TIMEOUT_MIN` | `5` | Minutes without output before a turn is stopped |
+| `acpSessionTimeoutMs` | `AGY_ACP_SESSION_TIMEOUT_MS` | `30000` | Time limit for opening an agy conversation, in milliseconds |
+| `acpUsageEstimate` | `AGY_USAGE_ESTIMATE` | `estimate` | Show estimated token use in the footer: `estimate` or `off` |
+| `defaultModel` | `AGY_DEFAULT_MODEL` | `gemini-4-hydrogen` | Model of `AskAntigravity` |
+| `defaultThinking` | `AGY_DEFAULT_THINKING` | `medium` | Thinking level of `AskAntigravity`: `minimal`, `low`, `medium`, `high` or `xhigh` |
+| `debug` | `AGY_DEBUG` | `false` | Log every event |
 
-Additional customization files live in `antigravity-bridge/` under `omp`'s agent directory (`~/.omp/agent` unless `PI_CODING_AGENT_DIR` or an `omp` profile moves it):
+Two more files live in `antigravity-bridge/` under `omp`'s agent directory (`~/.omp/agent` by default):
 
-- `direct-tools.txt`: one tool name per line to expose directly on ACP alongside default builtins.
-- `prompt-append.md`: extra instructions appended to the system prompt sent to `agy`.
-- `logs/<YYYY-MM-DD>.ndjson`: 14-day rotated, secret-redacted daily support logs (`debug` logs all levels).
-
-## `/agy` Command
-
-| Subcommand | Description |
-| --- | --- |
-| `/agy` / `/agy settings` | Open the interactive settings menu (or print current settings in non-UI mode) |
-| `/agy status` | Show driver state, session count, MCP bridge port, models, and runtime flags |
-| `/agy doctor` | Run `agy` version, driver, MCP bridge, approval gate, handoff, log path, and session diagnostics |
-| `/agy clear` | Clear bound Antigravity session mappings |
-| `/agy tools [all\|codemode\|mcp\|none\|list\|hide <name>\|show <name>\|reset]` | Switch bridge tool mode or manage per-session hidden tools |
-| `/agy steps [inline\|cards]` | Inspect or switch native ACP step rendering mode |
-| `/agy handoff [digest\|sync]` | Inspect or switch cross-provider handoff mode |
-| `/agy web [on\|off]` | Inspect or toggle `webTools` |
-| `/agy background [on\|off]` | Inspect or toggle `backgroundWatch` |
-| `/agy subagents` | Show the active/recent subagent roster observed on ACP turns |
-| `/agy logs` | Show daily support log path and recent entries |
-| `/agy auth` | Show `agy` Google sign-in instructions |
-| `/agy account` | Show the active Antigravity account |
-| `/agy quota` | Show remaining Antigravity model quota |
-| `/agy artifacts [open <id\|name>]` | List or open artifacts in the active Antigravity conversation |
-| `/agy tasks [tail <id>]` | List or tail background task logs in the active Antigravity conversation |
-
-`/agy tools <mode>`, `/agy steps`, `/agy handoff`, `/agy web`, `/agy background` and the toggles in the `/agy` settings menu save to the global plugin settings, like `omp plugin config set`. When an `AGY_*` variable or the project's `.omp/plugin-overrides.json` still sets that key, the command says so and names the value that stays in effect. `webTools` and `askTool` register their tools when `omp` starts, so a change to them takes effect on the next start.
+- `prompt-append.md`: text added to the system prompt sent to agy.
+- `logs/<YYYY-MM-DD>.ndjson`: logs of the last 14 days, with secrets removed.

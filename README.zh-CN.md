@@ -1,91 +1,76 @@
 # omp-antigravity-bridge
 
-面向 `oh-my-omp`（`omp`）的原生 Antigravity（`agy acp`）扩展，将 Google Antigravity 接入为一级模型提供商、MCP 工具宿主、后台任务监听器与单次委托工具。
+[English](README.md) | 简体中文
 
-## 功能特性
+把 Google Antigravity（`agy`）和 `omp` 接在一起：`agy` 可以当 `omp` 的子代理，也可以当会话的模型；双方能互发消息，也能请对方帮忙。任何一方都拿不到对方的原生工具。
 
-- **原生 `antigravity` 提供商**：通过持久化的 `agy acp` 会话调用 Antigravity 模型，支持思考深度档位、会话复用、动态模型发现、`leanAgent` 精简代理模式与 `usage.contextTokens` 精确修正。
-- **MCP 工具桥接**：通过本地 Streamable HTTP MCP 服务将 `omp` 工具与技能（`activate_skill`）暴露给 `agy`（`all`、`codemode`、`mcp`、`none`），支持慢调用升级与 `bridge_poll_result` 长轮询、会话级工具隐藏以及 `direct-tools.txt` 自定义直连工具。
-- **默认拒绝审批门（`antigravity_native_approval`）**：将默认拒绝的 `PreToolUse` hook 合并进私有 ACP home，将 `agy` 原生变更操作接入 `omp` 的 `tools.approvalMode`、`tools.approval` 与 `tools.restrictedFolders` 策略。
-- **上下文交接（`digest` 与 `sync`）**：支持自门控 G1 增量摘要与 96 KB 文本 / 3 MiB 图片预算的完整 `sync` 同步模式、压缩自动轮换、`prompt-append.md` 附加提示词及切模型交接提示。
-- **后台任务监听唤醒（`backgroundWatch`）**：监控 `agy` 原生后台任务日志并在任务结束后自动唤醒模型，支持跨 `/reload` 与 `/resume` 续接。
-- **原生 JSX 渲染**：支持将 `agy` 原生工具步骤以内联思考流（`inline`）或原生 JSX 卡片（`cards`）形式展示，并提供底部实时 ACP 用量估算状态。
-- **委托与网页工具**：完整参数版 `AskAntigravity`（`mode`、`effort`、`digest`、`includeContext`、`background`），以及默认关闭、严格校验原生步骤的 `agy_web_search` / `agy_read_url`。
-- **工具帮助 topic（`help://`）**：功能：每个工具的说明只保留一句用途和一份 topic 索引，其余调用指引作为 topic 由模型按需读取。时机：调用前按需读取——选择 `plan` 或 `accept-edits`、或要用 `includeContext` 共享对话前读 `help://AskAntigravity/modes`；续接已有对话或发起后台运行前读 `help://AskAntigravity/runs`；依赖回答前、或调用因未验证或被拒而失败后读 `help://agy_web_search/verification` 与 `help://agy_read_url/verification`。实例：`help://agy_web_search/verification` 写明只有观察到已完成的 `search_web` 步骤才接受回答，且会话提供方是 antigravity 时调用会被拒绝。
-- **`/agy` 命令**：内置健康诊断、状态查看、子代理花名册、每日日志、配额、账号、产物、任务、工具可见性与交互式设置菜单。
+## 机制
+
+**agy 当子代理**
+
+- **`agy` agent** — 功能：新增名为 `agy` 的 agent，用 Antigravity 模型和 agy 自己的工具完成任务，在 Agent Hub 里和其他子代理一样显示。时机：`task` 或 `fork_task` 把 agent 指定为 `agy` 时。实例：`task` 传入 `{"name": "AgyOne", "agent": "agy", "task": "…"}`。
+- **模型绑定** — 功能：模型取自 `@omp-antigravity-bridge` 角色；角色没有绑定，或绑到了其他提供商的模型时，拒绝启动。时机：`agy` 子代理启动前。实例：`The agy agent has no Antigravity model configured (resolved to: @omp-antigravity-bridge).`
+- **发给 agy 的消息** — 功能：把启动它的 agent 发来的消息送进 agy 正在进行的这一轮，不打断它手上的工作；agy 已经结束时，消息会唤醒它，之前的对话仍然保留。时机：`omp` 的 agent 写 `agent://<id>` 时。实例：agy 正在运行 `sleep 45` 时发去的暗号，会出现在它随后写的文件里。
+- **agy 发出的消息（`SendMessage`）** — 功能：agy 给 `omp` 的 agent 发消息，送不到时报错。时机：agy 调用 `omp` MCP 服务的 `SendMessage` 时；每个 Antigravity 会话都带有这个服务。实例：`{"to": "Main", "message": "READY-41"}`。
+- **交回结果（`SubmitResult`）** — 功能：这一轮结束时，把 agy 的结果交给启动它的 agent。时机：agy 在子代理会话里调用 `SubmitResult` 时。实例：`{"data": {"report": "…"}}` 会成为那次 `task` 调用的结果。
+
+**请对方帮忙**
+
+- **`AskAntigravity`** — 功能：把一项独立任务交给另一个 agy 进程并取回答案；`plan` 要求 agy 只审阅，`conversationId` 续接之前的运行，`includeContext` 附上当前对话，`background` 立即返回。时机：`omp` 的模型调用它时；会话本身用的就是 Antigravity 模型时会拒绝。实例：模型在这类调用前读取 `help://AskAntigravity/modes` 和 `help://AskAntigravity/runs` 里的细节。
+- **`AskOmp`** — 功能：供 agy 使用的 MCP 服务，在当前工作区另起一个 `omp` 进程并返回它的回答，与已经打开的 `omp` 会话没有关系。时机：agy 调用 `AskOmp` 时；超过 150 秒还没有答案时，用 `AskOmpResult` 继续等。实例：`{"prompt": "…", "model": "anthropic/claude-haiku-5-5"}`；把返回的编号填进 `conversation` 就能接着问。
+
+**agy 当会话模型**
+
+- **`antigravity` 提供商** — 功能：在 `/model` 里提供 Antigravity 的模型和思考档位，每个会话对应一段 agy 对话。时机：会话使用 `antigravity/…` 模型时。实例：`omp --model antigravity/gemini-4-hydrogen`。
+- **上下文交接** — 功能：把 agy 没有参与的轮次交给它，可以是摘要（`digest`），也可以是 96 KB 文本和 3 MiB 图片以内的历史（`sync`）。时机：会话切换到 Antigravity 模型时，或压缩之后。实例：把 `handoff` 设为 `sync`。
+- **后台任务唤醒** — 功能：agy 启动的后台任务结束后唤醒模型，`/reload` 和 `/resume` 之后仍然有效。时机：agy 的一轮结束而后台任务还在运行时。实例：把 `backgroundWatch` 设为 `false` 可以关闭。
+- **显示 agy 的步骤** — 功能：在思考文字里（`inline`）或用卡片（`cards`）显示 agy 用了哪些工具，并在底栏估算 token 用量。时机：agy 使用工具时。实例：``✓ run_command `sleep 45` ``。
+
+## 权限
+
+agy 的权限请求一律立即批准，`AskOmp` 以 `--approval-mode yolo` 运行 `omp`。双方修改文件、运行命令时都不会询问。
 
 ## 前置条件
 
-- [`omp`](https://github.com/oh-my-omp)（`oh-my-omp`）
-- `agy` CLI `>= 1.5.3`
-- 已在 `agy` 中完成 Google 账号登录：
-
-```sh
-agy login
-# 或：agy acp --login
-agy login --status
-```
+- [`omp`](https://github.com/oh-my-omp)
+- `agy` 1.5.3 或更高版本，并已用 `agy login` 登录
 
 ## 安装
 
 ```sh
-omp plugin install /path/to/omp-antigravity-bridge
-# 或
-omp plugin install git+https://github.com/oh-my-omp/omp-antigravity-bridge.git
+omp plugin install git+https://github.com/oh-my-omp/omp-antigravity-bridge.git#release
 ```
 
-## 配置项
+要使用 `agy` agent，打开 `/model`，选择 "+ New role"，把角色命名为 `omp-antigravity-bridge`，再绑定一个 `antigravity/…` 模型。
 
-配置项是 `omp-antigravity-bridge` 的 `omp` 插件设置，在其 `package.json` 的 `omp.settings` 中声明。全局设置用 `omp plugin config set omp-antigravity-bridge <key> <value>` 或下文的 `/agy` 切换命令；按项目设置写在 `.omp/plugin-overrides.json`（`{"settings": {"omp-antigravity-bridge": {…}}}`）；按进程设置用对应的 `AGY_*` 环境变量，它优先于前两者。无效值会记一条警告并改用下一个来源；设置文件读不出来时同样如此。
+要让 agy 能用 `AskOmp`，在 agy 里添加一次这个服务，之后所有 agy 会话都能使用：
 
-| 设置项 | 环境变量 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- | --- |
-| `binary` | `AGY_BIN` | `string` | `""` | `agy` 可执行文件路径；留空时从 `PATH` 查找 `agy` |
-| `bridgeTools` | `AGY_BRIDGE_TOOLS` | `enum` | `"all"` | 通过 MCP 桥接暴露给 `agy` 的 `omp` 工具范围：`all`、`codemode`、`mcp` 或 `none` |
-| `nativeSteps` | `AGY_NATIVE_STEPS` | `enum` | `"inline"` | `agy` 原生 ACP 工具步骤展示方式：`inline`（思考流内联）或 `cards`（JSX 卡片） |
-| `approvalsGateMode` | `AGY_APPROVALS_GATE_MODE` | `enum` | `"auto"` | 审批门启用模式：`auto`、`dedicated` 或 `off` |
-| `approvalsMode` | `AGY_APPROVALS_MODE` | `enum` | `"inherit"` | 审批决策模式：`inherit`（跟随 `omp` 设置）、`ask`、`allow` 或 `deny` |
-| `digest` | `AGY_DIGEST` | `boolean` | `true` | 是否包含 `omp` 侧轮次与摘要的上下文摘要 |
-| `handoff` | `AGY_HANDOFF` | `enum` | `"digest"` | 跨提供商上下文交接模式：`digest` 或 `sync` |
-| `systemPrompt` | `AGY_SYSTEM_PROMPT` | `boolean` | `true` | 是否向 `agy` 转发相关 `omp` 系统提示词块（规则、技能、附加提示词） |
-| `askTool` | `AGY_ASK_TOOL` | `boolean` | `true` | 是否注册 `AskAntigravity` 单次委托工具 |
-| `webTools` | `AGY_WEB_TOOLS` | `boolean` | `false` | 是否注册 opt-in 的 `agy_web_search` 与 `agy_read_url` 工具 |
-| `backgroundWatch` | `AGY_BACKGROUND_WATCH` | `boolean` | `true` | 是否监听 `agy` 原生后台任务并在结束后唤醒模型 |
-| `leanAgent` | `AGY_LEAN_AGENT` | `boolean` | `false` | 是否以精简桥接提示词模式运行 ACP |
-| `readOnly` | `AGY_READ_ONLY` | `boolean` | `false` | 是否拒绝 `agy` 原生变更操作 |
-| `turnTimeoutMin` | `AGY_TURN_TIMEOUT_MIN` | `number` | `15` | 单轮总超时时间（分钟；等待 `omp` 工具调用期间暂停计时） |
-| `inactivityTimeoutMin` | `AGY_INACTIVITY_TIMEOUT_MIN` | `number` | `5` | 空闲卡死超时时间（分钟；等待 `omp` 工具调用期间暂停计时） |
-| `acpSessionTimeoutMs` | `AGY_ACP_SESSION_TIMEOUT_MS` | `number` | `30000` | ACP `session/new` 与 `session/load` RPC 超时时间（毫秒） |
-| `acpUsageEstimate` | `AGY_USAGE_ESTIMATE` | `enum` | `"estimate"` | ACP 未返回精确用量时的回退及底部估算显示：`estimate` 或 `off` |
-| `defaultModel` | `AGY_DEFAULT_MODEL` | `string` | `"gemini-4-hydrogen"` | `AskAntigravity` 默认模型 |
-| `defaultThinking` | `AGY_DEFAULT_THINKING` | `enum` | `"medium"` | `AskAntigravity` 默认思考深度：`minimal`、`low`、`medium`、`high` 或 `xhigh` |
-| `debug` | `AGY_DEBUG` | `boolean` | `false` | 把 debug 级别的桥接事件写入 `omp` 日志，并在每日支持日志中保留全部级别 |
+```sh
+agy mcp add --env BUN_BE_BUN=1 ask-omp -- omp ~/.omp/plugins/node_modules/omp-antigravity-bridge/src/ask-omp/server.ts
+```
 
-自定义文件放在 `omp` agent 目录下的 `antigravity-bridge/` 中（默认 `~/.omp/agent`，`PI_CODING_AGENT_DIR` 或 `omp` profile 会改变它）：
+## 设置
 
-- `direct-tools.txt`：每行一个工具名，额外以直连方式暴露给 ACP。
-- `prompt-append.md`：附加到发往 `agy` 的系统提示词末尾的自定义内容。
-- `logs/<YYYY-MM-DD>.ndjson`：保留 14 天、自动脱敏的每日支持日志（开启 `debug` 时记录全部级别）。
+在 `/settings` → Plugins 里修改，或运行 `omp plugin config set omp-antigravity-bridge <key> <value>`。项目可以在 `.omp/plugin-overrides.json` 里覆盖（`{"settings": {"omp-antigravity-bridge": {…}}}`），环境变量优先于前两者。
 
-## `/agy` 命令
+| 设置项 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `binary` | `AGY_BIN` | `""` | `agy` 的路径；留空时从 `PATH` 查找 |
+| `nativeSteps` | `AGY_NATIVE_STEPS` | `inline` | 在思考文字里（`inline`）或用卡片（`cards`）显示 agy 的步骤 |
+| `digest` | `AGY_DIGEST` | `true` | 把 agy 没有参与的轮次做成摘要交给它 |
+| `handoff` | `AGY_HANDOFF` | `digest` | 上下文交接方式：`digest` 或 `sync` |
+| `systemPrompt` | `AGY_SYSTEM_PROMPT` | `true` | 把 `omp` 的规则和附加提示词转给 agy |
+| `askTool` | `AGY_ASK_TOOL` | `true` | 提供 `AskAntigravity`；下次启动生效 |
+| `backgroundWatch` | `AGY_BACKGROUND_WATCH` | `true` | agy 的后台任务结束后唤醒模型 |
+| `turnTimeoutMin` | `AGY_TURN_TIMEOUT_MIN` | `15` | agy 单轮最长时间（分钟） |
+| `inactivityTimeoutMin` | `AGY_INACTIVITY_TIMEOUT_MIN` | `5` | 多少分钟没有输出就停止这一轮 |
+| `acpSessionTimeoutMs` | `AGY_ACP_SESSION_TIMEOUT_MS` | `30000` | 打开 agy 对话的时限（毫秒） |
+| `acpUsageEstimate` | `AGY_USAGE_ESTIMATE` | `estimate` | 在底栏显示估算的 token 用量：`estimate` 或 `off` |
+| `defaultModel` | `AGY_DEFAULT_MODEL` | `gemini-4-hydrogen` | `AskAntigravity` 使用的模型 |
+| `defaultThinking` | `AGY_DEFAULT_THINKING` | `medium` | `AskAntigravity` 的思考档位：`minimal`、`low`、`medium`、`high` 或 `xhigh` |
+| `debug` | `AGY_DEBUG` | `false` | 记录全部事件 |
 
-| 子命令 | 说明 |
-| --- | --- |
-| `/agy` / `/agy settings` | 打开交互式设置菜单（非 UI 模式下打印当前配置摘要） |
-| `/agy status` | 查看驱动状态、绑定会话数、MCP 桥接端口、模型数与运行开关 |
-| `/agy doctor` | 运行 `agy` 版本、驱动、MCP 桥接、审批门、交接模式、日志路径与会话健康诊断 |
-| `/agy clear` | 清除已绑定的 Antigravity 会话映射 |
-| `/agy tools [all\|codemode\|mcp\|none\|list\|hide <name>\|show <name>\|reset]` | 切换桥接工具模式或管理会话级隐藏工具 |
-| `/agy steps [inline\|cards]` | 查看或切换原生 ACP 步骤展示方式 |
-| `/agy handoff [digest\|sync]` | 查看或切换跨提供商交接模式 |
-| `/agy web [on\|off]` | 查看或切换 `webTools` 开关 |
-| `/agy background [on\|off]` | 查看或切换 `backgroundWatch` 开关 |
-| `/agy subagents` | 查看当前会话记录的子代理花名册 |
-| `/agy logs` | 查看每日支持日志路径与近期日志记录 |
-| `/agy auth` | 查看 `agy` Google 登录指引 |
-| `/agy account` | 查看当前登录的 Antigravity 账号信息 |
-| `/agy quota` | 查看当前 Antigravity 模型配额状态 |
-| `/agy artifacts [open <id\|name>]` | 列出或打开当前 Antigravity 会话中的产物 |
-| `/agy tasks [tail <id>]` | 列出或跟踪当前 Antigravity 会话中的后台任务日志 |
+`omp` 的 agent 目录（默认 `~/.omp/agent`）下的 `antigravity-bridge/` 里还有两类文件：
 
-`/agy tools <mode>`、`/agy steps`、`/agy handoff`、`/agy web`、`/agy background` 以及 `/agy` 设置菜单里的开关都会像 `omp plugin config set` 一样保存到全局插件设置。若该项仍被 `AGY_*` 环境变量或本项目的 `.omp/plugin-overrides.json` 设定，命令会说明这一点并给出仍在生效的值。`webTools` 与 `askTool` 在 `omp` 启动时注册工具，改动它们要到下次启动才生效。
+- `prompt-append.md`：附加到发给 agy 的系统提示词里的文字。
+- `logs/<YYYY-MM-DD>.ndjson`：最近 14 天的日志，已去除密钥。
