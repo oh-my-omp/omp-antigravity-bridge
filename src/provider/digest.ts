@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Context, Message, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import type { BridgeToolsMode, HandoffMode, PromptImageBlock, PromptResourceBlock } from "../contracts.ts";
+import type { HandoffMode, PromptImageBlock, PromptResourceBlock } from "../contracts.ts";
 import { buildSyncHistoryResource, buildSyncTranscript, packPromptFrame } from "./history-sync.ts";
 
 export const ACP_MESSAGE_BUDGET_BYTES = 96_000;
@@ -27,9 +27,6 @@ export const COMPACTION_RESUME_PROMPT =
 export const TOOLS_DISABLED_NOTE =
 	"[Tool calls are disabled for this request. Do not call any tool; answer in text only, from the context you already have.]";
 
-export const TOOLS_DISABLED_RESULT =
-	"Refused: tool calls are disabled for this request. Do not call any tool; answer in text only, from the context you already have.";
-
 export const DIGEST_PREAMBLE =
 	"[The following is context from the broader OMP session that this Antigravity turn was not directly spawned for: compaction summaries and turns handled by other providers or OMP's own tools. Your own prior turns are already in your conversation history. Use this for continuity only.]";
 
@@ -41,17 +38,8 @@ export const SYSTEM_PROMPT_UPDATE_PREAMBLE =
 
 export const SYSTEM_PROMPT_END = "[END SYSTEM PROMPT]";
 
-export const TOOL_PRIORITY_NOTE =
-	"[Tool priority: this conversation runs inside OMP, not as a standalone agy session; the user only sees what surfaces in OMP. When a bridged OMP tool covers the same purpose as a native tool, prefer the bridged tool. Extension tools not declared directly are listed in bridge_tool_info and invoked through bridge_call_tool. When a bridge call answers STILL RUNNING, poll bridge_poll_result until it settles or instructs you to end your turn.]";
-
-export const ACP_TOOL_NOTE =
-	"[ACP note: bridged OMP file and shell tools are declared directly in your tool list. For long-running commands, prefer the bridged bash tool over native shell commands so polling keeps the turn alive.]";
-
-export const CODEMODE_NOTE =
-	'[Codemode configuration: call bridged OMP tools inside codemode scripts via tools.<name>(args) with {"code": "<JavaScript>"}. Keep script return values compact (under ~8 KB).]';
-
-export const CODEMODE_MIXED_NOTE =
-	'[Codemode is also available for batched multi-step operations via bridge_call_tool with name "codemode" and {"code": "<JavaScript>"}. Keep script return values compact (under ~8 KB).]';
+export const OWN_TOOLS_NOTE =
+	"[This conversation runs inside OMP, and the user only sees your replies there. Work with your own native tools: the OMP tools named above are not available to you. The `omp` MCP server only exchanges messages and results with OMP agents: where the instructions above say `write agent://<id>`, call its `SendMessage`; where they say `yield`, call its `SubmitResult` with the same arguments.]";
 
 export interface TrailingUserRun {
 	readonly prompt: string | null;
@@ -64,7 +52,6 @@ export interface RetryResumeInput {
 	readonly messages: readonly Message[];
 	readonly userPrompt: string | null;
 	readonly hasImages: boolean;
-	readonly hasLateResults: boolean;
 	readonly hasBoundConversation: boolean;
 	readonly isCompactionHandoff: boolean;
 	readonly isEphemeral: boolean;
@@ -124,10 +111,6 @@ export interface SysPromptPlan {
 }
 
 export interface PromptBuildOptions {
-	readonly bridgeTools?: BridgeToolsMode;
-	readonly hasCodemode?: boolean;
-	readonly hasBash?: boolean;
-	readonly lean?: boolean;
 	readonly sendEmptySystemPrompt?: boolean;
 	readonly sysPromptUpdate?: boolean;
 	readonly userAppend?: string;
@@ -158,7 +141,7 @@ export interface AcpPromptPackageInput {
 	readonly compactionHandoff: boolean;
 	readonly compactionResume: boolean;
 	readonly isRetryResume: boolean;
-	readonly isLateBoundDelivery: boolean;
+	readonly isResultReply: boolean;
 	readonly isEphemeral: boolean;
 	readonly toolsDisabled: boolean;
 	readonly digestMaxChars?: number;
@@ -367,7 +350,7 @@ export function extractTrailingUserRun(
 }
 
 export function resolveRetryResume(input: RetryResumeInput): RetryResumeDecision {
-	if (input.userPrompt || input.hasImages || input.hasLateResults) {
+	if (input.userPrompt || input.hasImages) {
 		return { kind: "none" };
 	}
 	const lastMessage = input.messages[input.messages.length - 1];
@@ -621,35 +604,15 @@ export function planSystemPrompt(input: SysPromptPlanInput, cap: number = SYS_PR
 	return { ship: "update", capped: false, claimHash: hash, claimUpdates: currentUpdates + 1 };
 }
 
-function composeToolNotes(options?: PromptBuildOptions): string {
-	if (options?.lean) return "";
-	const mode = options?.bridgeTools ?? "all";
-	if (mode === "none") return "";
-	const notes: string[] = [TOOL_PRIORITY_NOTE];
-	if (mode === "all" && options?.hasBash !== false) {
-		notes.push(ACP_TOOL_NOTE);
-	}
-	if (mode === "all" && options?.hasCodemode) {
-		notes.push(CODEMODE_MIXED_NOTE);
-	}
-	if (mode === "codemode" && options?.hasCodemode !== false) {
-		notes.push(CODEMODE_NOTE);
-	}
-	return notes.join("\n\n");
-}
-
 export function buildFullPrompt(systemPrompt: string | undefined, digest: string, prompt: string, options?: PromptBuildOptions): string {
 	const parts: string[] = [];
-	const notes = composeToolNotes(options);
-	const hasSys =
-		(typeof systemPrompt === "string" && systemPrompt.length > 0) ||
-		(options?.sendEmptySystemPrompt === true && (notes.length > 0 || Boolean(options.userAppend) || options.sysPromptUpdate === true));
+	const hasSys = (typeof systemPrompt === "string" && systemPrompt.length > 0) || options?.sendEmptySystemPrompt === true;
 	if (hasSys) {
 		const preamble = options?.sysPromptUpdate ? SYSTEM_PROMPT_UPDATE_PREAMBLE : SYSTEM_PROMPT_PREAMBLE;
-		const body = [systemPrompt, notes, options?.userAppend]
+		const body = [systemPrompt, OWN_TOOLS_NOTE, options?.userAppend]
 			.filter((part): part is string => typeof part === "string" && part.length > 0)
 			.join("\n\n");
-		parts.push(body.length > 0 ? `${preamble}\n\n${body}\n\n${SYSTEM_PROMPT_END}` : `${preamble}\n\n${SYSTEM_PROMPT_END}`);
+		parts.push(`${preamble}\n\n${body}\n\n${SYSTEM_PROMPT_END}`);
 	}
 	if (digest) {
 		parts.push(`${DIGEST_PREAMBLE}\n\n${digest}`);
@@ -694,7 +657,7 @@ export function planAcpPromptPackage(input: AcpPromptPackageInput): AcpPromptPac
 
 	const effectiveSysEnabled = input.systemPromptEnabled || (input.isEphemeral && (input.context.tools?.length ?? 0) === 0);
 
-	const plain = !input.isRetryResume && !input.compactionResume && !input.isLateBoundDelivery;
+	const plain = !input.isRetryResume && !input.compactionResume && !input.isResultReply;
 	const sysPlan = planSystemPrompt({
 		enabled: effectiveSysEnabled,
 		current: effectiveSysForHash,
@@ -722,7 +685,7 @@ export function planAcpPromptPackage(input: AcpPromptPackageInput): AcpPromptPac
 	}
 
 	let syncFallbackTriggered = false;
-	const syncWanted = input.handoff === "sync" && !input.syncFallbackActive && !input.isRetryResume && !input.isLateBoundDelivery;
+	const syncWanted = input.handoff === "sync" && !input.syncFallbackActive && !input.isRetryResume && !input.isResultReply;
 
 	if (syncWanted) {
 		const syncStart = input.bound ? input.watermark : 0;
@@ -783,7 +746,7 @@ export function planAcpPromptPackage(input: AcpPromptPackageInput): AcpPromptPac
 			syncFallbackTriggered ||
 			input.syncFallbackActive === true) &&
 		!input.isRetryResume &&
-		!input.isLateBoundDelivery;
+		!input.isResultReply;
 
 	const availableChars = acpDigest.chars(promptBytes, digestCap);
 	if (!digestWanted || availableChars === null) {

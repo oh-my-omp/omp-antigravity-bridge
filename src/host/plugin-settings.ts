@@ -1,17 +1,7 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { getPluginSettings } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
-import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/manager";
 import manifest from "../../package.json";
-import type {
-	ApprovalGateMode,
-	ApprovalModeChoice,
-	BridgeSettings,
-	BridgeToolsMode,
-	HandoffMode,
-	NativeStepsMode,
-	ThinkingTier,
-	UsageEstimateMode,
-} from "../contracts.ts";
+import type { BridgeSettings, HandoffMode, NativeStepsMode, ThinkingTier, UsageEstimateMode } from "../contracts.ts";
 
 export const PLUGIN_ID = manifest.name;
 
@@ -65,10 +55,7 @@ function enumOf<T extends string>(allowed: readonly T[]): Parser<T> {
 	};
 }
 
-const BRIDGE_TOOLS_MODES: readonly BridgeToolsMode[] = ["all", "codemode", "mcp", "none"];
 const NATIVE_STEPS_MODES: readonly NativeStepsMode[] = ["inline", "cards"];
-const APPROVAL_GATE_MODES: readonly ApprovalGateMode[] = ["auto", "dedicated", "off"];
-const APPROVAL_MODE_CHOICES: readonly ApprovalModeChoice[] = ["inherit", "ask", "allow", "deny"];
 const USAGE_ESTIMATE_MODES: readonly UsageEstimateMode[] = ["estimate", "off"];
 const HANDOFF_MODES: readonly HandoffMode[] = ["digest", "sync"];
 const THINKING_TIERS: readonly ThinkingTier[] = ["minimal", "low", "medium", "high", "xhigh"];
@@ -76,18 +63,12 @@ const THINKING_TIERS: readonly ThinkingTier[] = ["minimal", "low", "medium", "hi
 function settingsFrom(pick: PickSetting): BridgeSettings {
 	return {
 		binary: pick("binary", parseText),
-		bridgeTools: pick("bridgeTools", enumOf(BRIDGE_TOOLS_MODES)),
 		nativeSteps: pick("nativeSteps", enumOf(NATIVE_STEPS_MODES)),
-		approvalsGateMode: pick("approvalsGateMode", enumOf(APPROVAL_GATE_MODES)),
-		approvalsMode: pick("approvalsMode", enumOf(APPROVAL_MODE_CHOICES)),
 		digest: pick("digest", parseBool),
 		handoff: pick("handoff", enumOf(HANDOFF_MODES)),
 		systemPrompt: pick("systemPrompt", parseBool),
 		askTool: pick("askTool", parseBool),
-		webTools: pick("webTools", parseBool),
 		backgroundWatch: pick("backgroundWatch", parseBool),
-		leanAgent: pick("leanAgent", parseBool),
-		readOnly: pick("readOnly", parseBool),
 		turnTimeoutMin: pick("turnTimeoutMin", parsePositiveNumber),
 		inactivityTimeoutMin: pick("inactivityTimeoutMin", parsePositiveNumber),
 		acpSessionTimeoutMs: pick("acpSessionTimeoutMs", parsePositiveNumber),
@@ -147,15 +128,4 @@ export async function loadBridgeSettings(
 	const { settings, invalid } = resolveBridgeSettings(raw, env);
 	if (invalid.length > 0) logger.warn("antigravity-bridge ignored invalid plugin settings", { keys: invalid });
 	return settings;
-}
-
-export async function saveBridgeSettings(cwd: string, patch: Partial<BridgeSettings>): Promise<void> {
-	const manager = new PluginManager(cwd);
-	for (const [key, value] of Object.entries(patch)) {
-		if (value !== undefined) await manager.setPluginSetting(PLUGIN_ID, key, value);
-	}
-}
-
-export function settingEnvVar(key: SettingKey): string {
-	return DECLARED[key].env;
 }

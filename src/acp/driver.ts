@@ -1,21 +1,7 @@
-import type {
-	AcpMcpServerConfig,
-	BridgeLogFn,
-	DriverActivity,
-	DriverSnapshot,
-	DriverState,
-	LeanAgentSpec,
-	PermissionRequest,
-	TurnDriver,
-	TurnHandle,
-	TurnOutcome,
-	TurnRequest,
-} from "../contracts.ts";
-import { type AcpAgentInfo, AcpConnection, type AcpExitInfo, type AcpPermissionHandler } from "./connection.ts";
+import type { AcpMcpServerConfig, BridgeLogFn, DriverActivity, TurnDriver, TurnHandle, TurnOutcome, TurnRequest } from "../contracts.ts";
+import { AcpConnection, type AcpExitInfo, type AcpPromptResult } from "./connection.ts";
 import { KNOWN_STOP_REASONS, mapSessionUpdate, mapStopReason, type TrackedToolCall } from "./events.ts";
-import type { StageAgyHomeOptions } from "./home.ts";
 
-const LIFECYCLE_LIMIT = 24;
 const DEFAULT_PENDING_TOOL_STALL_CAP_MS = 30 * 60_000;
 const DEFAULT_CANCEL_GRACE_MS = 10_000;
 const ASYNC_SUBAGENT_TOOLS: ReadonlySet<string> = new Set(["invoke_subagent", "run_subagent", "browser_subagent", "send_message"]);
@@ -62,14 +48,8 @@ function trackAsyncWork(asyncWork: Set<string>, name: string, rawInput: unknown,
 export interface AcpDriverOptions {
 	readonly bin: string | (() => string);
 	readonly binArgs?: readonly string[] | (() => readonly string[]);
-	readonly isolateHome?: boolean | StageAgyHomeOptions;
-	readonly onHomeStaged?: (stagedHome: string) => void;
-	readonly leanAgent?: () => LeanAgentSpec | undefined;
 	readonly extraEnv?: Readonly<Record<string, string>>;
 	readonly mcpServers?: () => readonly AcpMcpServerConfig[];
-	readonly permissions?: () => "auto" | "deny";
-	readonly onPermissionRequest?: AcpPermissionHandler;
-	readonly permissionParkMs?: number;
 	readonly pendingToolStallCapMs?: number;
 	readonly cancelGraceMs?: number;
 	readonly sessionOpTimeoutMs?: number | (() => number);
@@ -85,13 +65,12 @@ interface ActiveTurn {
 	readonly resolve: (outcome: TurnOutcome) => void;
 	readonly outcome: Promise<TurnOutcome>;
 	readonly handle: TurnHandle;
+	readonly markPrompted: () => void;
 	promptStarted: boolean;
+	promptSeq: number;
 	sawResult: boolean;
 	aborted: boolean;
 	abortReason: string | undefined;
-	parks: number;
-	overallDeadline: number | null;
-	overallRemainingMs: number | null;
 	overallTimer?: ReturnType<typeof setTimeout>;
 	idleTimer?: ReturnType<typeof setTimeout>;
 	cancelTimer?: ReturnType<typeof setTimeout>;
@@ -103,38 +82,16 @@ interface ActiveTurn {
 	activityCount: number;
 }
 
-interface LifecycleEntry {
-	readonly at: number;
-	readonly event: string;
-	readonly detail?: string;
-}
-
 export class AcpDriver implements TurnDriver {
 	readonly #opts: AcpDriverOptions;
-	#state: DriverState = "idle";
 	#conn: AcpConnection | undefined;
 	#active: ActiveTurn | undefined;
 	#queueTail: Promise<void> = Promise.resolve();
-	readonly #lifecycle: LifecycleEntry[] = [];
-	#spawns = 0;
-	#turns = 0;
-	#reused = 0;
-	#lastSessionId: string | undefined;
-	#agentInfo: AcpAgentInfo | undefined;
 	onTurnEnd?: (outcome: TurnOutcome) => void;
 
 	constructor(opts: AcpDriverOptions) {
 		this.#opts = opts;
 		this.#record("driver-created");
-	}
-
-	get state(): DriverState {
-		return this.#state;
-	}
-
-	get activeHandle(): TurnHandle | null {
-		const turn = this.#active;
-		return turn && !turn.closed ? turn.handle : null;
 	}
 
 	run(request: TurnRequest): Promise<TurnHandle> {
@@ -155,22 +112,6 @@ export class AcpDriver implements TurnDriver {
 			});
 	}
 
-	snapshot(): DriverSnapshot {
-		return {
-			state: this.#state,
-			conversationId: this.#active?.sessionId ?? this.#lastSessionId,
-			...(this.#agentInfo ? { agentInfo: this.#agentInfo } : {}),
-			...(this.#conn?.stagedHome ? { stagedHome: this.#conn.stagedHome } : {}),
-			stats: {
-				spawns: this.#spawns,
-				turns: this.#turns,
-				reused: this.#reused,
-				reconnects: Math.max(0, this.#spawns - 1),
-			},
-			lifecycle: [...this.#lifecycle],
-		};
-	}
-
 	async close(mode: "recycle" | "shutdown", reason?: string): Promise<void> {
 		this.#record(`close:${mode}`, reason);
 		const turn = this.#active;
@@ -184,7 +125,6 @@ export class AcpDriver implements TurnDriver {
 		}
 		const conn = this.#conn;
 		this.#conn = undefined;
-		this.#state = mode === "shutdown" ? "closed" : "idle";
 		if (conn) {
 			conn.abortAll(`driver ${mode}`);
 			conn.kill();
@@ -197,8 +137,6 @@ export class AcpDriver implements TurnDriver {
 		}
 		const turn = this.#createTurn(request);
 		this.#active = turn;
-		this.#state = "running";
-		this.#turns += 1;
 		this.#record("turn-start", request.model);
 
 		if (request.signal) {
@@ -226,7 +164,6 @@ export class AcpDriver implements TurnDriver {
 			if (request.conversationId) {
 				if (conn.reuseSession(request.conversationId)) {
 					reused = true;
-					this.#reused += 1;
 					this.#record("session-reuse", request.conversationId);
 				} else {
 					this.#record("session-load", request.conversationId);
@@ -278,17 +215,30 @@ export class AcpDriver implements TurnDriver {
 		this.#armOverall(turn);
 		this.#armIdle(turn);
 
-		try {
-			turn.promptStarted = true;
-			const sessionId = turn.sessionId;
-			const result = await this.#sessionStep(
+		const sessionId = turn.sessionId;
+		const answered = this.#awaitPrompt(turn, sessionId, () =>
+			this.#sessionStep(
 				conn,
 				turn,
 				reused,
-				() => conn.prompt(sessionId, request.prompt, request.images, request.resources),
+				() => {
+					turn.promptStarted = true;
+					return conn.prompt(sessionId, request.prompt, request.images, request.resources);
+				},
 				() => this.#applyTurnConfig(conn, turn),
-			);
-			if (turn.closed) return;
+			),
+		);
+		turn.markPrompted();
+		await answered;
+	}
+
+	async #awaitPrompt(turn: ActiveTurn, sessionId: string, send: () => Promise<AcpPromptResult>): Promise<void> {
+		turn.promptSeq += 1;
+		const seq = turn.promptSeq;
+		const superseded = (): boolean => turn.closed || seq !== turn.promptSeq;
+		try {
+			const result = await send();
+			if (superseded()) return;
 			turn.sawResult = true;
 			if (result.usage) {
 				this.#emitActivity(turn, { kind: "usage", usage: result.usage });
@@ -305,7 +255,7 @@ export class AcpDriver implements TurnDriver {
 				...(result.usage ? { usage: result.usage } : {}),
 			});
 		} catch (err) {
-			if (turn.closed) return;
+			if (superseded()) return;
 			const aborted = turn.aborted;
 			this.#settle(turn, {
 				status: aborted ? "ABORTED" : "ERROR",
@@ -314,6 +264,16 @@ export class AcpDriver implements TurnDriver {
 				aborted,
 			});
 		}
+	}
+
+	#steerTurn(turn: ActiveTurn, prompt: string): boolean {
+		const conn = this.#conn;
+		const sessionId = turn.sessionId;
+		if (turn.closed || turn.aborted || !turn.promptStarted || !sessionId || !conn?.alive) return false;
+		this.#record("steer", sessionId);
+		this.#armIdle(turn);
+		void this.#awaitPrompt(turn, sessionId, () => conn.prompt(sessionId, prompt));
+		return true;
 	}
 
 	async #applyTurnConfig(conn: AcpConnection, turn: ActiveTurn): Promise<void> {
@@ -335,14 +295,15 @@ export class AcpDriver implements TurnDriver {
 			reused &&
 			!turn.closed &&
 			!turn.aborted &&
+			turn.promptSeq <= 1 &&
 			turn.activityCount === 0 &&
 			turn.toolTracker.size === 0 &&
-			turn.parks === 0 &&
 			Boolean(turn.sessionId);
 		try {
 			return await step();
 		} catch (err) {
 			if (!retryable() || !turn.sessionId) throw err;
+			turn.promptStarted = false;
 			this.#record("session-reload-retry", turn.sessionId);
 			conn.dropSession(turn.sessionId);
 			await conn.loadSession(turn.sessionId, turn.request.cwd);
@@ -355,24 +316,15 @@ export class AcpDriver implements TurnDriver {
 
 	#ensureConnection(request: TurnRequest): Promise<AcpConnection> {
 		if (this.#conn?.alive) return Promise.resolve(this.#conn);
-		this.#state = "starting";
-		this.#spawns += 1;
-		const lean = this.#opts.leanAgent?.();
 		const rawArgs = typeof this.#opts.binArgs === "function" ? this.#opts.binArgs() : this.#opts.binArgs;
 		const bin = typeof this.#opts.bin === "function" ? this.#opts.bin() : this.#opts.bin;
 		const conn = new AcpConnection({
 			bin,
 			binArgs: rawArgs,
-			isolateHome: this.#opts.isolateHome,
-			onHomeStaged: this.#opts.onHomeStaged,
-			leanAgent: lean,
 			extraEnv: this.#opts.extraEnv,
 			cwd: request.cwd,
 			mcpServers: this.#opts.mcpServers,
 			log: this.#opts.log,
-			permissions: this.#opts.permissions,
-			onPermissionRequest: this.#opts.onPermissionRequest ? (req) => this.#parkForPermission(req) : undefined,
-			permissionParkMs: this.#opts.permissionParkMs,
 			sessionOpTimeoutMs: this.#opts.sessionOpTimeoutMs,
 			initTimeoutMs: this.#opts.initTimeoutMs,
 			maxFrameBytes: this.#opts.maxFrameBytes,
@@ -383,31 +335,13 @@ export class AcpDriver implements TurnDriver {
 		this.#record("spawn", bin);
 		return conn
 			.start()
-			.then(() => {
-				this.#agentInfo = conn.agentInfo;
-				if (this.#state === "starting") this.#state = "running";
-				return conn;
-			})
+			.then(() => conn)
 			.catch((err: unknown) => {
-				if (this.#conn === conn) {
-					this.#conn = undefined;
-					this.#state = "idle";
-				}
+				if (this.#conn === conn) this.#conn = undefined;
 				conn.kill();
 				this.#record("start-failed", describeError(err));
 				throw err;
 			});
-	}
-
-	async #parkForPermission(req: PermissionRequest): Promise<string | null | undefined> {
-		const turn = this.#active;
-		const parked = turn !== undefined && !turn.closed;
-		if (parked) this.#pauseTurn(turn);
-		try {
-			return await this.#opts.onPermissionRequest!(req);
-		} finally {
-			if (parked && !turn.closed) this.#resumeTurn(turn);
-		}
 	}
 
 	#onConnectionUpdate(sessionId: string | null, update: unknown): void {
@@ -437,7 +371,6 @@ export class AcpDriver implements TurnDriver {
 		}
 		const turn = this.#active;
 		this.#conn = undefined;
-		if (this.#state !== "closed") this.#state = "idle";
 		this.#record("connection-exited", info.signal ?? (info.code !== null ? String(info.code) : "unknown"));
 		if (!turn || turn.closed) return;
 		if (turn.aborted) {
@@ -463,22 +396,6 @@ export class AcpDriver implements TurnDriver {
 	#emitActivity(turn: ActiveTurn, activity: DriverActivity): void {
 		if (turn.closed) return;
 		turn.request.onActivity(activity);
-	}
-
-	#pauseTurn(turn: ActiveTurn): void {
-		if (turn.closed) return;
-		turn.parks += 1;
-		this.#clearIdle(turn);
-		this.#pauseOverall(turn);
-	}
-
-	#resumeTurn(turn: ActiveTurn): void {
-		if (turn.closed || turn.parks === 0) return;
-		turn.parks -= 1;
-		if (turn.parks === 0) {
-			this.#armIdle(turn);
-			this.#resumeOverall(turn);
-		}
 	}
 
 	#abortTurn(turn: ActiveTurn, reason?: string): void {
@@ -520,26 +437,26 @@ export class AcpDriver implements TurnDriver {
 
 	#createTurn(request: TurnRequest): ActiveTurn {
 		const { promise: outcome, resolve } = Promise.withResolvers<TurnOutcome>();
+		const { promise: prompted, resolve: markPrompted } = Promise.withResolvers<void>();
 		const turn: ActiveTurn = {
 			request,
 			sessionId: request.conversationId,
 			closed: false,
 			resolve,
 			outcome,
+			markPrompted,
 			handle: {
 				outcome,
+				prompted,
 				conversationId: () => turn.sessionId,
-				pauseTimeouts: () => this.#pauseTurn(turn),
-				resumeTimeouts: () => this.#resumeTurn(turn),
+				steer: (prompt: string) => this.#steerTurn(turn, prompt),
 				abort: (reason?: string) => this.#abortTurn(turn, reason),
 			},
 			promptStarted: false,
+			promptSeq: 0,
 			sawResult: false,
 			aborted: false,
 			abortReason: undefined,
-			parks: 0,
-			overallDeadline: null,
-			overallRemainingMs: null,
 			idleShortened: false,
 			lastActivityMs: Date.now(),
 			toolTracker: new Map(),
@@ -551,49 +468,21 @@ export class AcpDriver implements TurnDriver {
 	}
 
 	#armOverall(turn: ActiveTurn): void {
-		const budget = turn.request.turnTimeoutMs;
-		if (turn.overallTimer) clearTimeout(turn.overallTimer);
-		if (turn.parks > 0) {
-			turn.overallDeadline = null;
-			turn.overallRemainingMs = budget > 0 ? budget : null;
-			return;
-		}
-		turn.overallRemainingMs = null;
-		this.#startOverallTimer(turn, budget);
-	}
-
-	#startOverallTimer(turn: ActiveTurn, ms: number): void {
-		if (ms <= 0) return;
-		turn.overallDeadline = Date.now() + ms;
+		const budgetMs = turn.request.turnTimeoutMs;
+		if (budgetMs <= 0) return;
 		turn.overallTimer = setTimeout(() => {
 			if (turn.closed) return;
 			this.#record("timeout", turn.sessionId);
 			this.#conn?.abortAll("turn deadline");
 			this.#conn?.kill();
-			this.#failTurn(turn, `ACP turn exceeded the ${turn.request.turnTimeoutMs}ms deadline`);
-		}, ms);
-	}
-
-	#pauseOverall(turn: ActiveTurn): void {
-		if (turn.overallDeadline === null) return;
-		if (turn.overallTimer) clearTimeout(turn.overallTimer);
-		turn.overallTimer = undefined;
-		turn.overallRemainingMs = Math.max(1, turn.overallDeadline - Date.now());
-		turn.overallDeadline = null;
-	}
-
-	#resumeOverall(turn: ActiveTurn): void {
-		if (turn.overallRemainingMs === null) return;
-		const remaining = turn.overallRemainingMs;
-		turn.overallRemainingMs = null;
-		this.#startOverallTimer(turn, remaining);
+			this.#failTurn(turn, `ACP turn exceeded the ${budgetMs}ms deadline`);
+		}, budgetMs);
 	}
 
 	#armIdle(turn: ActiveTurn, delayMs?: number): void {
 		if (turn.idleTimer) clearTimeout(turn.idleTimer);
 		turn.idleTimer = undefined;
 		turn.idleShortened = false;
-		if (turn.parks > 0) return;
 		const idleMs = turn.request.inactivityTimeoutMs;
 		if (idleMs <= 0) return;
 		if (delayMs === undefined) turn.lastActivityMs = Date.now();
@@ -622,12 +511,6 @@ export class AcpDriver implements TurnDriver {
 		}, armedMs);
 	}
 
-	#clearIdle(turn: ActiveTurn): void {
-		if (turn.idleTimer) clearTimeout(turn.idleTimer);
-		turn.idleTimer = undefined;
-		turn.idleShortened = false;
-	}
-
 	#settle(turn: ActiveTurn, outcome: TurnOutcome): void {
 		if (turn.closed) return;
 		turn.closed = true;
@@ -635,8 +518,7 @@ export class AcpDriver implements TurnDriver {
 		if (turn.idleTimer) clearTimeout(turn.idleTimer);
 		if (turn.cancelTimer) clearTimeout(turn.cancelTimer);
 		if (this.#active === turn) this.#active = undefined;
-		if (this.#state !== "closed") this.#state = "idle";
-		if (outcome.conversationId) this.#lastSessionId = outcome.conversationId;
+		turn.markPrompted();
 		turn.resolve(outcome);
 		try {
 			this.onTurnEnd?.(outcome);
@@ -655,8 +537,6 @@ export class AcpDriver implements TurnDriver {
 	}
 
 	#record(event: string, detail?: string): void {
-		this.#lifecycle.push({ at: Date.now(), event, ...(detail ? { detail } : {}) });
-		if (this.#lifecycle.length > LIFECYCLE_LIMIT) this.#lifecycle.shift();
 		this.#opts.log?.(`acp.${event}`, detail ? { detail } : undefined, "debug");
 	}
 }

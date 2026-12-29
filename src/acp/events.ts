@@ -14,12 +14,10 @@ export interface TrackedToolCall {
 	readonly command?: string;
 	readonly query?: string;
 	readonly diff?: string;
-	readonly callIdArgument?: string;
 	readonly rawInput?: unknown;
 }
 
-const USAGE_KEY = /usage|tokens?/i;
-const NATIVE_MCP_RE = /^mcp_(pi-bridge(?:-\d+)?)_(.+)$/;
+const NATIVE_MCP_RE = /^mcp_(omp)_(.+)$/;
 const TITLE_TOOL_RE = /(?:Run|Running)\s+([A-Za-z_][\w.]*)/i;
 
 export const KNOWN_STOP_REASONS: ReadonlySet<string> = new Set(["end_turn", "cancelled", "max_tokens", "refusal", "max_turn_requests"]);
@@ -187,7 +185,6 @@ export function mapSessionUpdate(update: unknown, tracker?: Map<string, TrackedT
 				rawDiff?.path;
 			const command = firstString(args, ["command", "CommandLine", "cmd"]);
 			const query = firstString(args, ["query", "Query", "pattern", "Pattern", "SearchQuery"]);
-			const callIdArgument = stringField(args.callId);
 			const hasRawInput = Object.keys(args).length > 0;
 			const tracked: TrackedToolCall = {
 				name,
@@ -196,7 +193,6 @@ export function mapSessionUpdate(update: unknown, tracker?: Map<string, TrackedT
 				...(command ? { command } : {}),
 				...(query ? { query } : {}),
 				...(diff ? { diff } : {}),
-				...(callIdArgument ? { callIdArgument } : {}),
 				...(hasRawInput ? { rawInput: args } : {}),
 			};
 			tracker?.set(callId, tracked);
@@ -211,7 +207,6 @@ export function mapSessionUpdate(update: unknown, tracker?: Map<string, TrackedT
 					...(command ? { command } : {}),
 					...(query ? { query } : {}),
 					...(diff ? { diff } : {}),
-					...(callIdArgument ? { callIdArgument } : {}),
 					...(hasRawInput ? { rawInput: args } : {}),
 				},
 			];
@@ -253,7 +248,6 @@ export function mapSessionUpdate(update: unknown, tracker?: Map<string, TrackedT
 					...(tracked?.query ? { query: tracked.query } : {}),
 					...(output !== undefined ? { output } : {}),
 					...(diff ? { diff } : {}),
-					...(tracked?.callIdArgument ? { callIdArgument: tracked.callIdArgument } : {}),
 					...(tracked?.rawInput !== undefined ? { rawInput: tracked.rawInput } : {}),
 				},
 			];
@@ -282,14 +276,4 @@ export function mapStopReason(stopReason: unknown): {
 		default:
 			return { status: "OK", aborted: false };
 	}
-}
-
-export function frameCarriesUsage(value: unknown, depth = 0): boolean {
-	if (depth > 8 || typeof value !== "object" || value === null) return false;
-	if (Array.isArray(value)) return value.some((item) => frameCarriesUsage(item, depth + 1));
-	for (const [key, item] of Object.entries(value)) {
-		if (USAGE_KEY.test(key) && (typeof item === "number" || (typeof item === "object" && item !== null))) return true;
-		if (frameCarriesUsage(item, depth + 1)) return true;
-	}
-	return false;
 }

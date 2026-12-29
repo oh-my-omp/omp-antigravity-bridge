@@ -31,7 +31,6 @@ const ASK_TOPICS: readonly ToolTopic[] = [
 			"# Plan, accept-edits and shared context",
 			"",
 			"- `accept-edits` lets Antigravity change files in the workspace it runs in. `plan` appends a read-only, review-only guard to the prompt; the guard is an instruction to agy, and the agy CLI does not enforce it.",
-			"- While the bridge's `readOnly` setting is on, only `plan` runs; an `accept-edits` call is refused.",
 			"- `includeContext` exports this omp conversation as markdown to a temporary file in the workspace (the system temp directory if that fails) and tells agy to read it before the task. The file is removed when the run ends. Agy spends tokens reading it, so share the conversation only when the task needs it; otherwise put the needed context into the prompt.",
 		].join("\n"),
 	},
@@ -61,7 +60,9 @@ export const askAntigravityParameters = z.object({
 		.optional(),
 	mode: z
 		.enum(["plan", "accept-edits"])
-		.describe("Execution mode: plan (read-only/review-only guardrails, allowed in readOnly) or accept-edits (refused in readOnly).")
+		.describe(
+			"Execution mode: plan asks agy to review only and change nothing; accept-edits lets it change files. Defaults to accept-edits.",
+		)
 		.optional(),
 	digest: z
 		.boolean()
@@ -395,16 +396,6 @@ export function buildAskAntigravityToolDefinition(deps: AskAntigravityDeps): Ask
 					tr(
 						"Error: thinking and effort are synonyms for the same knob; pass one, not both with different values.",
 						"错误：thinking 与 effort 表示同一思考档位，请仅传递其一或保持一致。",
-					),
-					baseDetails,
-				);
-			}
-
-			if (settings.readOnly && mode !== "plan") {
-				return refusedResult(
-					tr(
-						'Error: AskAntigravity accept-edits mode is disabled while readOnly mode is enabled. Use mode: "plan" or disable readOnly.',
-						'错误：只读模式开启时禁用 AskAntigravity 的 accept-edits 模式，请改用 mode: "plan" 或关闭只读模式。',
 					),
 					baseDetails,
 				);

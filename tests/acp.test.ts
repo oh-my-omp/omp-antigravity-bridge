@@ -4,15 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { AcpAuthError, AcpConnection } from "../src/acp/connection.ts";
 import { AcpDriver } from "../src/acp/driver.ts";
-import {
-	formatNativeDiff,
-	frameCarriesUsage,
-	mapSessionUpdate,
-	mapStopReason,
-	parseAcpTurnUsage,
-	type TrackedToolCall,
-} from "../src/acp/events.ts";
-import { canonicalizeStagedHomePath, removeStagedAgyHome, stageAgyHome, sweepStagedAgyHomes } from "../src/acp/home.ts";
+import { formatNativeDiff, mapSessionUpdate, mapStopReason, parseAcpTurnUsage, type TrackedToolCall } from "../src/acp/events.ts";
 import {
 	isKnownNoiseLine,
 	JsonRpcResponseError,
@@ -21,7 +13,6 @@ import {
 	MAX_FRAME_BYTES,
 	stripGluedNoise,
 } from "../src/acp/jsonrpc.ts";
-import { COMPACT_RETURN_SENTENCE, createLeanAgentSpec, LEAN_AGENT_NAME, leanAgentBody } from "../src/acp/lean-agent.ts";
 import type { DriverActivity, TurnRequest } from "../src/contracts.ts";
 
 const tempDirs: string[] = [];
@@ -42,10 +33,11 @@ afterEach(() => {
 function writeFakeAcpServer(dir: string): string {
 	const scriptPath = path.join(dir, "fake-acp.mjs");
 	const source = `
+import fs from "node:fs";
 import readline from "node:readline";
 
 const mode = process.env.FAKE_ACP_MODE || "normal";
-const argv = process.argv.slice(2);
+fs.appendFileSync(new URL("./spawns.log", import.meta.url), process.pid + "\\n");
 let nextSession = 1;
 let promptCount = 0;
 const sessions = new Map();
@@ -66,19 +58,8 @@ rl.on("line", (line) => {
 		handleRequest(msg);
 	} else if (msg.method) {
 		handleNotification(msg);
-	} else if (msg.id !== undefined) {
-		handleResponse(msg);
 	}
 });
-
-let permissionResolver = null;
-function handleResponse(msg) {
-	if (permissionResolver) {
-		const r = permissionResolver;
-		permissionResolver = null;
-		r(msg.result);
-	}
-}
 
 function handleNotification(msg) {
 	if (msg.method === "session/cancel") {
@@ -112,7 +93,7 @@ function handleRequest(msg) {
 		}
 		const sessionId = "sess-" + String(nextSession++);
 		sessions.set(sessionId, true);
-		seenSessionParams.push({ method: "session/new", params: msg.params, argv });
+		seenSessionParams.push({ method: "session/new", params: msg.params });
 		send({ jsonrpc: "2.0", id: msg.id, result: { sessionId, configOptions: [] } });
 		return;
 	}
@@ -150,38 +131,6 @@ function handleRequest(msg) {
 		if (mode === "crash-first" && promptCount === 1) {
 			process.stderr.write("fatal crash\\n");
 			process.exit(42);
-			return;
-		}
-		if (mode === "permission") {
-			const permId = 900 + promptCount;
-			send({
-				jsonrpc: "2.0",
-				id: permId,
-				method: "session/request_permission",
-				params: {
-					sessionId: sid,
-					toolCall: { toolCallId: "tc-perm", kind: "execute", title: "Run shell" },
-					options: [
-						{ optionId: "allow-once", kind: "allow_once", name: "Allow once" },
-						{ optionId: "allow-always", kind: "allow_always", name: "Allow always" },
-						{ optionId: "reject-once", kind: "reject_once", name: "Reject" },
-					],
-				},
-			});
-			permissionResolver = (res) => {
-				send({
-					jsonrpc: "2.0",
-					method: "session/update",
-					params: {
-						sessionId: sid,
-						update: {
-							sessionUpdate: "agent_message_chunk",
-							content: { type: "text", text: "perm:" + JSON.stringify(res?.outcome ?? null) },
-						},
-					},
-				});
-				send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
-			};
 			return;
 		}
 		if (mode === "slow" || mode === "ignore-cancel") {
@@ -385,97 +334,6 @@ describe("src/acp/jsonrpc.ts", () => {
 	});
 });
 
-describe("src/acp/home.ts", () => {
-	test("stages isolated home, strips pi-bridge and disabled servers, symlinks app data, and stages lean agent", () => {
-		const root = makeTempDir("acp-home-test-");
-		const geminiHome = path.join(root, "gemini");
-		const stagingParent = path.join(root, "staging");
-		fs.mkdirSync(path.join(geminiHome, "config", "skills"), { recursive: true });
-		fs.mkdirSync(path.join(geminiHome, "config", "agents", "user-agent"), { recursive: true });
-		fs.mkdirSync(path.join(geminiHome, "antigravity-cli", "brain"), { recursive: true });
-		fs.writeFileSync(path.join(geminiHome, "GEMINI.md"), "# User Instructions\n", "utf8");
-		fs.writeFileSync(path.join(geminiHome, "config", "settings.json"), '{"theme":"dark"}', "utf8");
-		fs.writeFileSync(
-			path.join(geminiHome, "config", "mcp_config.json"),
-			`\uFEFF${JSON.stringify({
-				mcpServers: {
-					"pi-bridge": { url: "http://127.0.0.1:1" },
-					"pi-bridge-9999": { url: "http://127.0.0.1:2" },
-					disabledServer: { url: "http://127.0.0.1:3", disabled: true },
-					keepMe: { url: "http://127.0.0.1:4" },
-				},
-			})}`,
-			"utf8",
-		);
-
-		const staged = stageAgyHome({
-			geminiHome,
-			parentDir: stagingParent,
-			leanAgent: { name: "pi-bridge-lean", body: "Use pi-bridge only." },
-		});
-
-		const stagedMcp = JSON.parse(fs.readFileSync(path.join(staged, "config", "mcp_config.json"), "utf8")) as {
-			mcpServers: Record<string, unknown>;
-		};
-		expect(Object.keys(stagedMcp.mcpServers)).toEqual(["keepMe"]);
-		expect(fs.lstatSync(path.join(staged, "antigravity-cli")).isSymbolicLink()).toBe(true);
-		expect(fs.lstatSync(path.join(staged, "config", "skills")).isSymbolicLink()).toBe(true);
-		expect(fs.readFileSync(path.join(staged, "GEMINI.md"), "utf8")).toBe("# User Instructions\n");
-		expect(fs.readFileSync(path.join(staged, "config", "settings.json"), "utf8")).toBe('{"theme":"dark"}');
-
-		const leanAgentMdPath = path.join(staged, "config", "agents", "pi-bridge-lean", "agent.md");
-		expect(fs.existsSync(leanAgentMdPath)).toBe(true);
-		expect(fs.readFileSync(leanAgentMdPath, "utf8")).toContain("excludeDefaultComponents: true");
-		expect(fs.existsSync(path.join(geminiHome, "config", "agents", "pi-bridge-lean"))).toBe(false);
-		expect(fs.lstatSync(path.join(staged, "config", "agents", "user-agent")).isSymbolicLink()).toBe(true);
-
-		removeStagedAgyHome(staged);
-		expect(fs.existsSync(staged)).toBe(false);
-	});
-
-	test("sweeps only dead pid homes and canonicalizes dead staged paths safely", () => {
-		const root = makeTempDir("acp-sweep-test-");
-		const geminiHome = path.join(root, "gemini");
-		const stagingDir = path.join(root, "staging");
-		fs.mkdirSync(path.join(geminiHome, "antigravity-cli", "brain"), { recursive: true });
-		fs.mkdirSync(path.join(geminiHome, "config", "skills"), { recursive: true });
-		fs.mkdirSync(path.join(stagingDir, "acp-home-111-dead"), { recursive: true });
-		fs.mkdirSync(path.join(stagingDir, "agy-home-222-alive"), { recursive: true });
-		fs.mkdirSync(path.join(stagingDir, `acp-home-${process.pid}-mine`), { recursive: true });
-		fs.mkdirSync(path.join(stagingDir, "unrelated-dir"), { recursive: true });
-
-		const swept = sweepStagedAgyHomes(stagingDir, (pid) => pid === 222);
-		expect(swept).toBe(1);
-		expect(fs.existsSync(path.join(stagingDir, "acp-home-111-dead"))).toBe(false);
-		expect(fs.existsSync(path.join(stagingDir, "agy-home-222-alive"))).toBe(true);
-		expect(fs.existsSync(path.join(stagingDir, `acp-home-${process.pid}-mine`))).toBe(true);
-		expect(fs.existsSync(path.join(stagingDir, "unrelated-dir"))).toBe(true);
-
-		const activeHomes = new Set<string>([path.join(stagingDir, "agy-home-222-alive")]);
-		const deadBrainFile = path.join(stagingDir, "acp-home-111-dead", "antigravity-cli", "brain", "plan.md");
-		const aliveBrainFile = path.join(stagingDir, "agy-home-222-alive", "antigravity-cli", "brain", "plan.md");
-		const traversalPath = path.join(stagingDir, "acp-home-111-dead", "antigravity-cli", "..", "config", "mcp_config.json");
-		const privateConfig = path.join(stagingDir, "acp-home-111-dead", "config", "mcp_config.json");
-
-		expect(canonicalizeStagedHomePath(deadBrainFile, activeHomes, { geminiHome, stagingDir })).toBe(
-			path.join(geminiHome, "antigravity-cli", "brain", "plan.md"),
-		);
-		expect(canonicalizeStagedHomePath(aliveBrainFile, activeHomes, { geminiHome, stagingDir })).toBe(aliveBrainFile);
-		expect(canonicalizeStagedHomePath(traversalPath, activeHomes, { geminiHome, stagingDir })).toBe(traversalPath);
-		expect(canonicalizeStagedHomePath(privateConfig, activeHomes, { geminiHome, stagingDir })).toBe(privateConfig);
-
-		const toolArgs = {
-			file_path: deadBrainFile,
-			content: `do not touch ${deadBrainFile}`,
-			command: `cat ${deadBrainFile}`,
-		};
-		const rewritten = canonicalizeStagedHomePath(toolArgs, activeHomes, { geminiHome, stagingDir });
-		expect(rewritten.file_path).toBe(path.join(geminiHome, "antigravity-cli", "brain", "plan.md"));
-		expect(rewritten.command).toBe(`cat ${path.join(geminiHome, "antigravity-cli", "brain", "plan.md")}`);
-		expect(rewritten.content).toBe(toolArgs.content);
-	});
-});
-
 describe("src/acp/events.ts", () => {
 	test("maps chunks, tool calls with native diffs, lean MCP unwrapping, and exact usage", () => {
 		const tracker = new Map<string, TrackedToolCall>();
@@ -543,16 +401,16 @@ describe("src/acp/events.ts", () => {
 				sessionUpdate: "tool_call",
 				toolCallId: "tc-lean",
 				name: "call_mcp_tool",
-				rawInput: { ServerName: "pi-bridge", ToolName: "bash", Arguments: { command: "echo hi" } },
+				rawInput: { ServerName: "omp", ToolName: "SendMessage", Arguments: { query: "echo hi" } },
 			},
 			tracker,
 		);
 		expect(leanStart[0]).toMatchObject({
 			kind: "tool_call",
 			callId: "tc-lean",
-			name: "bash",
-			mcpServer: "pi-bridge",
-			command: "echo hi",
+			name: "SendMessage",
+			mcpServer: "omp",
+			query: "echo hi",
 			status: "started",
 		});
 
@@ -571,54 +429,19 @@ describe("src/acp/events.ts", () => {
 			cacheRead: 10,
 			cacheWrite: 5,
 		});
-		expect(frameCarriesUsage({ update: { usage: { inputTokens: 5 } } })).toBe(true);
-		expect(frameCarriesUsage({ update: { rawInput: { token: "secret-string" } } })).toBe(false);
 		expect(mapStopReason("cancelled")).toEqual({ status: "ABORTED", aborted: true });
 		expect(mapStopReason("refusal").status).toBe("ERROR");
-	});
-
-	test("a bridge_poll_result call carries the bridge callId it polls, from start through completion", () => {
-		const tracker = new Map<string, TrackedToolCall>();
-		const started = mapSessionUpdate(
-			{
-				sessionUpdate: "tool_call",
-				toolCallId: "agy-call-7",
-				name: "mcp_pi-bridge_bridge_poll_result",
-				title: "Running mcp_pi-bridge_bridge_poll_result",
-				kind: "other",
-				rawInput: { callId: "bridge-call-uuid" },
-			},
-			tracker,
-		);
-		const completed = mapSessionUpdate(
-			{
-				sessionUpdate: "tool_call_update",
-				toolCallId: "agy-call-7",
-				status: "completed",
-				content: [{ type: "content", content: { type: "text", text: "build finished" } }],
-			},
-			tracker,
-		);
-		for (const activities of [started, completed]) {
-			expect(activities[0]).toMatchObject({
-				kind: "tool_call",
-				callId: "agy-call-7",
-				name: "bridge_poll_result",
-				mcpServer: "pi-bridge",
-				callIdArgument: "bridge-call-uuid",
-			});
-		}
 	});
 });
 
 describe("src/acp/connection.ts and src/acp/driver.ts", () => {
-	test("runs full turn lifecycle with eagerMcpServers, reuse, load replay suppression, and lean mode", async () => {
+	test("runs full turn lifecycle with eagerMcpServers, reuse, and load replay suppression", async () => {
 		const dir = makeTempDir("acp-driver-life-");
 		const server = writeFakeAcpServer(dir);
 		const driver = new AcpDriver({
 			bin: process.execPath,
 			binArgs: [server],
-			mcpServers: () => [{ name: "pi-bridge", type: "http", url: "http://127.0.0.1:1234/mcp", headers: [] }],
+			mcpServers: () => [{ name: "omp", type: "http", url: "http://127.0.0.1:1234/mcp", headers: [] }],
 		});
 
 		const activities1: DriverActivity[] = [];
@@ -651,7 +474,7 @@ describe("src/acp/connection.ts and src/acp/driver.ts", () => {
 			{ configId: "model", value: "gemini-4-neon" },
 			{ configId: "thought_level", value: "high" },
 		]);
-		expect(payload.sessionParams[0]?.params._meta).toEqual({ antigravity: { eagerMcpServers: ["pi-bridge"] } });
+		expect(payload.sessionParams[0]?.params._meta).toEqual({ antigravity: { eagerMcpServers: ["omp"] } });
 
 		const activities2: DriverActivity[] = [];
 		const handle2 = await driver.run({
@@ -661,8 +484,12 @@ describe("src/acp/connection.ts and src/acp/driver.ts", () => {
 		});
 		const outcome2 = await handle2.outcome;
 		expect(outcome2.status).toBe("OK");
-		expect(driver.snapshot().stats.reused).toBe(1);
-		expect(driver.snapshot().agentInfo?.version).toBe("1.5.26");
+		const sessionMethods = (activities: readonly DriverActivity[]): string[] => {
+			const reply = activities.find((a) => a.kind === "text");
+			const seen = JSON.parse(reply?.kind === "text" ? reply.delta : "{}") as { sessionParams: Array<{ method: string }> };
+			return seen.sessionParams.map((entry) => entry.method);
+		};
+		expect(sessionMethods(activities2)).toEqual(["session/new"]);
 
 		const activities3: DriverActivity[] = [];
 		const handle3 = await driver.run({
@@ -678,157 +505,14 @@ describe("src/acp/connection.ts and src/acp/driver.ts", () => {
 			.join("");
 		expect(combinedText3).not.toContain("replayed assistant");
 		expect(combinedText3).not.toContain("replayed user");
+		expect(sessionMethods(activities3)).toEqual(["session/new", "session/load"]);
 
 		await driver.close("shutdown");
-		expect(driver.state).toBe("closed");
-
-		const geminiHome = path.join(dir, "gemini");
-		fs.mkdirSync(path.join(geminiHome, "config"), { recursive: true });
-		const leanDriver = new AcpDriver({
-			bin: process.execPath,
-			binArgs: [server],
-			isolateHome: { geminiHome, parentDir: path.join(dir, "staging") },
-			leanAgent: () => ({ name: "pi-bridge-lean", body: "lean body" }),
-			mcpServers: () => [{ name: "pi-bridge", type: "http", url: "http://127.0.0.1:1234/mcp", headers: [] }],
-		});
-		const leanActivities: DriverActivity[] = [];
-		const leanHandle = await leanDriver.run({
-			...req1,
-			conversationId: undefined,
-			onActivity: (a) => leanActivities.push(a),
-		});
-		const leanOutcome = await leanHandle.outcome;
-		expect(leanOutcome.status).toBe("OK");
-		const leanText = leanActivities.find((a) => a.kind === "text");
-		const leanPayload = JSON.parse(leanText?.kind === "text" ? leanText.delta : "{}") as {
-			sessionParams: Array<{ params: Record<string, unknown>; argv?: string[] }>;
-		};
-		expect(leanPayload.sessionParams[0]?.params._meta).toBeUndefined();
-		expect(leanPayload.sessionParams[0]?.argv).toContain("--agent");
-		expect(leanPayload.sessionParams[0]?.argv).toContain("pi-bridge-lean");
-		await leanDriver.close("shutdown");
 	});
 
-	test("activeHandle is the handle run() resolved for as long as the turn runs", async () => {
-		const dir = makeTempDir("acp-handle-");
-		const server = writeFakeAcpServer(dir);
-		const driver = new AcpDriver({
-			bin: process.execPath,
-			binArgs: [server],
-			extraEnv: { FAKE_ACP_MODE: "slow", FAKE_ACP_DELAY_MS: "300" },
-		});
-		const handle = await driver.run({
-			prompt: "hold",
-			cwd: dir,
-			model: "gemini-4-neon",
-			turnTimeoutMs: 5000,
-			inactivityTimeoutMs: 5000,
-			onActivity: () => {},
-		});
-		expect(driver.activeHandle).toBe(handle);
-		expect(driver.activeHandle).toBe(driver.activeHandle);
-		expect((await handle.outcome).status).toBe("OK");
-		expect(driver.activeHandle).toBeNull();
-		await driver.close("shutdown");
-	});
-
-	test("handles session/request_permission fail-closed, auto, and parked human handler with always-memory", async () => {
-		const dir = makeTempDir("acp-perm-");
-		const server = writeFakeAcpServer(dir);
-
-		const denyDriver = new AcpDriver({
-			bin: process.execPath,
-			binArgs: [server],
-			extraEnv: { FAKE_ACP_MODE: "permission" },
-		});
-		const denyActs: DriverActivity[] = [];
-		const denyOut = await (
-			await denyDriver.run({
-				prompt: "go",
-				cwd: dir,
-				model: "gemini-4-neon",
-				turnTimeoutMs: 5000,
-				inactivityTimeoutMs: 5000,
-				onActivity: (a) => denyActs.push(a),
-			})
-		).outcome;
-		expect(denyOut.status).toBe("OK");
-		expect(denyActs.find((a) => a.kind === "text")).toEqual({
-			kind: "text",
-			delta: 'perm:{"outcome":"selected","optionId":"reject-once"}',
-		});
-		await denyDriver.close("shutdown");
-
-		let handlerCalls = 0;
-		const humanDriver = new AcpDriver({
-			bin: process.execPath,
-			binArgs: [server],
-			extraEnv: { FAKE_ACP_MODE: "permission" },
-			onPermissionRequest: async () => {
-				handlerCalls += 1;
-				return "allow-always";
-			},
-		});
-		const humanActs1: DriverActivity[] = [];
-		await (
-			await humanDriver.run({
-				prompt: "go 1",
-				cwd: dir,
-				model: "gemini-4-neon",
-				turnTimeoutMs: 5000,
-				inactivityTimeoutMs: 5000,
-				onActivity: (a) => humanActs1.push(a),
-			})
-		).outcome;
-		const humanActs2: DriverActivity[] = [];
-		await (
-			await humanDriver.run({
-				prompt: "go 2",
-				cwd: dir,
-				model: "gemini-4-neon",
-				turnTimeoutMs: 5000,
-				inactivityTimeoutMs: 5000,
-				onActivity: (a) => humanActs2.push(a),
-			})
-		).outcome;
-		expect(handlerCalls).toBe(1);
-		expect(humanActs2.find((a) => a.kind === "text")).toEqual({
-			kind: "text",
-			delta: 'perm:{"outcome":"selected","optionId":"allow-always"}',
-		});
-		await humanDriver.close("shutdown");
-	});
-
-	test("pauses and resumes overall and inactivity timeouts, defers stall on native tools, and supports cancel + teardown + reconnect", async () => {
+	test("defers stall on native tools and supports cancel, teardown, and reconnect", async () => {
 		const dir = makeTempDir("acp-timers-");
 		const server = writeFakeAcpServer(dir);
-
-		const pauseDriver = new AcpDriver({
-			bin: process.execPath,
-			binArgs: [server],
-			extraEnv: { FAKE_ACP_MODE: "slow", FAKE_ACP_DELAY_MS: "160" },
-		});
-		let promptStartedResolve!: () => void;
-		const promptStarted = new Promise<void>((r) => {
-			promptStartedResolve = r;
-		});
-		const handle = await pauseDriver.run({
-			prompt: "slow",
-			cwd: dir,
-			model: "gemini-4-neon",
-			turnTimeoutMs: 110,
-			inactivityTimeoutMs: 70,
-			onActivity: (a) => {
-				if (a.kind === "text" && a.delta === "slow-start:") promptStartedResolve();
-			},
-		});
-		await promptStarted;
-		handle.pauseTimeouts();
-		await new Promise((r) => setTimeout(r, 120));
-		handle.resumeTimeouts();
-		const pausedOutcome = await handle.outcome;
-		expect(pausedOutcome.status).toBe("OK");
-		await pauseDriver.close("shutdown");
 
 		const stallDriver = new AcpDriver({
 			bin: process.execPath,
@@ -889,6 +573,7 @@ describe("src/acp/connection.ts and src/acp/driver.ts", () => {
 		expect(fallbackOutcome.status).toBe("ABORTED");
 		await fallbackDriver.close("shutdown");
 
+		fs.rmSync(path.join(dir, "spawns.log"));
 		const crashDriver = new AcpDriver({
 			bin: process.execPath,
 			binArgs: [server],
@@ -918,7 +603,8 @@ describe("src/acp/connection.ts and src/acp/driver.ts", () => {
 			})
 		).outcome;
 		expect(recover.status).toBe("ERROR");
-		expect(crashDriver.snapshot().stats.reconnects).toBe(1);
+		const spawned = fs.readFileSync(path.join(dir, "spawns.log"), "utf8").trim().split("\n");
+		expect(new Set(spawned).size).toBe(2);
 		await crashDriver.close("shutdown");
 
 		const authConn = new AcpConnection({
@@ -932,104 +618,5 @@ describe("src/acp/connection.ts and src/acp/driver.ts", () => {
 		await authConn.start();
 		await expect(authConn.newSession(dir)).rejects.toBeInstanceOf(AcpAuthError);
 		authConn.kill();
-	});
-
-	test("leanAgentBody generates accurate prompts for direct, codemode-direct, codemode-mixed, and pair-only catalogs", () => {
-		expect(LEAN_AGENT_NAME).toBe("omp-bridge-lean");
-
-		const allMode = leanAgentBody({
-			tools: [
-				{ name: "read", description: "Read file" },
-				{ name: "bash", description: "Run bash" },
-				{ name: "codemode", description: "Custom codemode surface." },
-				{ name: "custom_ext", description: "Ext" },
-			],
-			codemodeDirect: false,
-		});
-		expect(allMode).toContain('ServerName "pi-bridge"');
-		expect(allMode).toContain("Direct OMP tools, call by ToolName with their arguments: read, bash.");
-		expect(allMode).toContain('ToolName "bridge_call_tool" with Arguments {"name":"codemode"');
-		expect(allMode).toContain("Custom codemode surface.");
-		expect(allMode).toContain(COMPACT_RETURN_SENTENCE);
-
-		const codemodeOnly = leanAgentBody({
-			tools: [{ name: "codemode" }],
-			codemodeDirect: true,
-		});
-		expect(codemodeOnly).not.toContain("Direct OMP tools");
-		expect(codemodeOnly).toContain('All OMP tool work runs through ToolName "codemode"');
-		expect(codemodeOnly).toContain("ALL_TOOLS lists every callable tool");
-		expect(codemodeOnly).toContain(COMPACT_RETURN_SENTENCE);
-
-		const pairOnly = leanAgentBody({ tools: [{ name: "custom_ext" }] });
-		expect(pairOnly).not.toContain("Direct OMP tools");
-		expect(pairOnly).not.toContain("codemode");
-		expect(pairOnly).toContain('ToolName "bridge_tool_info"');
-		expect(pairOnly).toContain('ToolName "bridge_poll_result"');
-	});
-
-	test("onHomeStaged and leanAgent plumb cleanly from AcpDriver through AcpConnection to stageAgyHome", async () => {
-		const dir = makeTempDir("acp-home-hook-");
-		const fakeHome = path.join(dir, "gemini-home");
-		const parentDir = path.join(dir, "staged-parent");
-		fs.mkdirSync(path.join(fakeHome, "config"), { recursive: true });
-		fs.writeFileSync(path.join(fakeHome, "config", "mcp_config.json"), JSON.stringify({ mcpServers: {} }));
-
-		const stagedOrder: string[] = [];
-		const staged = stageAgyHome({
-			geminiHome: fakeHome,
-			parentDir,
-			leanAgent: createLeanAgentSpec({ tools: [{ name: "read" }] }),
-			onHomeStaged: (homeDir) => {
-				stagedOrder.push(homeDir);
-				const agentMd = path.join(homeDir, "config", "agents", LEAN_AGENT_NAME, "agent.md");
-				expect(fs.existsSync(agentMd)).toBe(true);
-				fs.writeFileSync(path.join(homeDir, "config", "hooks.json"), JSON.stringify({ staged: true }));
-			},
-		});
-		expect(stagedOrder).toEqual([staged]);
-		expect(fs.existsSync(path.join(staged, "config", "hooks.json"))).toBe(true);
-		removeStagedAgyHome(staged);
-
-		expect(() =>
-			stageAgyHome({
-				geminiHome: fakeHome,
-				parentDir,
-				onHomeStaged: () => {
-					throw new Error("hook failed");
-				},
-			}),
-		).toThrow("hook failed");
-		expect(fs.readdirSync(parentDir)).toHaveLength(0);
-
-		const server = writeFakeAcpServer(dir);
-		const driverStagedHomes: string[] = [];
-		const driver = new AcpDriver({
-			bin: process.execPath,
-			binArgs: [server],
-			isolateHome: { geminiHome: fakeHome, parentDir },
-			leanAgent: () => createLeanAgentSpec({ tools: [{ name: "read" }, { name: "bash" }] }),
-			onHomeStaged: (homeDir) => {
-				driverStagedHomes.push(homeDir);
-				fs.writeFileSync(path.join(homeDir, "config", "gate-marker.json"), "{}");
-			},
-		});
-
-		const handle = await driver.run({
-			prompt: "ping",
-			cwd: dir,
-			model: "gemini-4-neon",
-			turnTimeoutMs: 5000,
-			inactivityTimeoutMs: 5000,
-			onActivity: () => undefined,
-		});
-		const outcome = await handle.outcome;
-		expect(outcome.status).toBe("OK");
-		expect(driverStagedHomes).toHaveLength(1);
-		const liveHome = driverStagedHomes[0]!;
-		expect(driver.snapshot().stagedHome).toBe(liveHome);
-		expect(fs.existsSync(path.join(liveHome, "config", "gate-marker.json"))).toBe(true);
-		expect(fs.existsSync(path.join(liveHome, "config", "agents", LEAN_AGENT_NAME, "agent.md"))).toBe(true);
-		await driver.close("shutdown");
 	});
 });

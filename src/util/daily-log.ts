@@ -11,10 +11,8 @@ export interface DailyLoggerOptions {
 }
 
 export interface DailyLogger {
-	readonly dir: string;
 	log(event: string, data?: unknown, level?: LogLevel): void;
 	flush(): Promise<void>;
-	todayPath(): string;
 }
 
 const MAX_STRING = 2000;
@@ -147,16 +145,12 @@ export function createDailyLogger(opts: DailyLoggerOptions): DailyLogger {
 	}
 
 	return {
-		dir,
 		log(event: string, data?: unknown, level: LogLevel = "debug"): void {
 			if (!shouldPersist(verbose, level, event, data)) return;
 			write(level, event, data);
 		},
 		flush(): Promise<void> {
 			return chain.catch(() => {});
-		},
-		todayPath(): string {
-			return path.join(dir, `${dayKey(now())}.ndjson`);
 		},
 	};
 }

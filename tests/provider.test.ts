@@ -6,8 +6,6 @@ import type { Api, AssistantMessage, AssistantMessageEvent, Context, Message, Mo
 import type {
 	BridgeSettings,
 	DriverActivity,
-	DriverSnapshot,
-	DriverState,
 	NativeBackgroundInfo,
 	NativeDisplayEvent,
 	PromptImageBlock,
@@ -39,7 +37,6 @@ import {
 	resolveRetryResume,
 	SYS_PROMPT_UPDATE_CAP,
 	TOOLS_DISABLED_NOTE,
-	TOOLS_DISABLED_RESULT,
 } from "../src/provider/digest.ts";
 import { buildSyncTranscript, packPromptFrame, SYNC_HISTORY_URI, SYNC_IMAGE_BUDGET_BYTES } from "../src/provider/history-sync.ts";
 import {
@@ -57,12 +54,8 @@ import {
 import { makeSessionKey, SessionStore } from "../src/provider/sessions.ts";
 import {
 	applyUsageCounters,
-	COMPACTION_PREEMPT_CAUSE,
 	clampOverflowUsage,
-	createAntigravityStreamSimple,
-	type ParkedToolCall,
-	preemptParkedTurnForCompaction,
-	type RoundTripBridge,
+	createAntigravityStream,
 	StreamSanitizer,
 	stampContextTokens,
 	zeroUsage,
@@ -89,18 +82,12 @@ function makeModel(overrides: Partial<Model<Api>> = {}): Model<Api> {
 function makeSettings(overrides: Partial<BridgeSettings> = {}): BridgeSettings {
 	return {
 		binary: "agy",
-		bridgeTools: "all",
 		nativeSteps: "inline",
-		approvalsGateMode: "auto",
-		approvalsMode: "inherit",
 		digest: true,
 		handoff: "digest",
 		systemPrompt: true,
 		askTool: true,
-		webTools: false,
 		backgroundWatch: true,
-		leanAgent: false,
-		readOnly: false,
 		turnTimeoutMin: 15,
 		inactivityTimeoutMin: 5,
 		acpSessionTimeoutMs: 30_000,
@@ -183,15 +170,12 @@ interface ControlledTurn {
 	readonly handle: TurnHandle;
 	emit(activity: DriverActivity): void;
 	settle(outcome: TurnOutcome): void;
-	paused: number;
-	resumed: number;
 	abortedReasons: string[];
 	convId: string | undefined;
 }
 
 class FakeTurnDriver implements TurnDriver {
-	state: DriverState = "idle";
-	activeHandle: TurnHandle | null = null;
+	#live: ControlledTurn | undefined;
 	onTurnEnd?: (outcome: TurnOutcome) => void;
 	readonly requests: TurnRequest[] = [];
 	readonly turns: ControlledTurn[] = [];
@@ -208,7 +192,6 @@ class FakeTurnDriver implements TurnDriver {
 			this.failNextRunWith = undefined;
 			throw err;
 		}
-		this.state = "running";
 		let resolveOutcome!: (outcome: TurnOutcome) => void;
 		const outcome = new Promise<TurnOutcome>((resolve) => {
 			resolveOutcome = resolve;
@@ -218,32 +201,23 @@ class FakeTurnDriver implements TurnDriver {
 			request,
 			handle: {
 				outcome,
+				prompted: Promise.resolve(),
 				conversationId: () => controlled.convId,
-				pauseTimeouts: () => {
-					controlled.paused += 1;
-				},
-				resumeTimeouts: () => {
-					controlled.resumed += 1;
-				},
+				steer: () => false,
 				abort: (reason?: string) => {
 					controlled.abortedReasons.push(reason ?? "aborted");
 				},
 			},
 			emit: (activity) => request.onActivity(activity),
 			settle: (result) => {
-				if (this.activeHandle === controlled.handle) {
-					this.activeHandle = null;
-					this.state = "idle";
-				}
+				if (this.#live === controlled) this.#live = undefined;
 				this.onTurnEnd?.(result);
 				resolveOutcome(result);
 			},
-			paused: 0,
-			resumed: 0,
 			abortedReasons: [],
 			convId: assignedConvId,
 		};
-		this.activeHandle = controlled.handle;
+		this.#live = controlled;
 		this.turns.push(controlled);
 		if (this.autoBehavior) {
 			queueMicrotask(() => this.autoBehavior?.(controlled));
@@ -251,89 +225,15 @@ class FakeTurnDriver implements TurnDriver {
 		return controlled.handle;
 	}
 
-	snapshot(): DriverSnapshot {
-		const latest = this.turns[this.turns.length - 1];
-		return {
-			state: this.state,
-			conversationId: latest?.convId,
-			stats: { spawns: 1, turns: this.turns.length, reused: 0, reconnects: 0 },
-			lifecycle: [],
-		};
-	}
-
 	async close(mode: "recycle" | "shutdown", reason?: string): Promise<void> {
 		this.closeCalls.push({ mode, reason });
 		if (this.hangCloseMs > 0) {
 			await new Promise((resolve) => setTimeout(resolve, this.hangCloseMs));
 		}
-		const active = this.turns.find((t) => t.handle === this.activeHandle);
+		const active = this.#live;
 		if (active) {
 			active.settle({ status: "ERROR", conversationId: active.convId, error: `closed:${reason ?? mode}` });
 		}
-		this.state = mode === "shutdown" ? "closed" : "idle";
-	}
-}
-
-class FakeRoundTripBridge implements RoundTripBridge {
-	readonly #pending = new Map<
-		string,
-		{
-			readonly call: ParkedToolCall;
-			readonly escalated: boolean;
-			readonly resolve: (result: { text: string; isError: boolean; images: readonly PromptImageBlock[] }) => void;
-		}
-	>();
-	readonly #listeners = new Set<(call: ParkedToolCall) => void>();
-	readonly resolved: Array<{
-		toolCallId: string;
-		text: string;
-		isError: boolean;
-		images: readonly PromptImageBlock[];
-	}> = [];
-	readonly dead = new Map<string, { name: string; reason: string }>();
-
-	get pendingIds(): readonly string[] {
-		return [...this.#pending.keys()];
-	}
-
-	get deadIds(): readonly string[] {
-		return [...this.dead.keys()];
-	}
-
-	subscribeParked(listener: (call: ParkedToolCall) => void): () => void {
-		this.#listeners.add(listener);
-		return () => {
-			this.#listeners.delete(listener);
-		};
-	}
-
-	isEscalated(callId: string): boolean {
-		return this.#pending.get(callId)?.escalated ?? false;
-	}
-
-	park(call: ParkedToolCall, escalated = false): Promise<{ text: string; isError: boolean; images: readonly PromptImageBlock[] }> {
-		return new Promise((resolve) => {
-			this.#pending.set(call.callId, { call, escalated, resolve });
-			for (const listener of this.#listeners) {
-				listener(call);
-			}
-		});
-	}
-
-	resolve(toolCallId: string, text: string, isError: boolean, images: readonly PromptImageBlock[] = []): boolean {
-		const entry = this.#pending.get(toolCallId);
-		if (!entry) return false;
-		this.#pending.delete(toolCallId);
-		this.resolved.push({ toolCallId, text, isError, images });
-		entry.resolve({ text, isError, images });
-		return true;
-	}
-
-	consumeDead(toolCallId: string): { readonly name: string; readonly reason: string } | undefined {
-		const entry = this.dead.get(toolCallId);
-		if (!entry) return undefined;
-		this.dead.delete(toolCallId);
-		return entry;
 	}
 }
 
@@ -541,16 +441,14 @@ describe("provider/sessions", () => {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	});
 
-	it("builds scoped session keys by sessionId, cwd, and lean flag", () => {
+	it("builds scoped session keys by sessionId, falling back to cwd", () => {
 		expect(makeSessionKey({ sessionId: "s1", cwd: "/repo" })).toBe("sid:s1@acp");
-		expect(makeSessionKey({ sessionId: "s1", cwd: "/repo", lean: true })).toBe("sid:s1@acp@lean");
 		expect(makeSessionKey({ cwd: "/repo" })).toBe("cwd:/repo@acp");
-		expect(makeSessionKey({ cwd: "/repo", lean: true })).toBe("cwd:/repo@acp@lean");
 	});
 
 	it("persists atomically with debouncing, merges multi-process edits, and rotates on compaction", async () => {
 		const filePath = path.join(tmpDir, "sessions.json");
-		const storeA = new SessionStore({ filePath, debounceMs: 15 });
+		const storeA = new SessionStore({ filePath, debounceMs: 60_000 });
 		const storeB = new SessionStore({ filePath, debounceMs: 0 });
 
 		storeA.set("sid:a@acp", {
@@ -572,7 +470,7 @@ describe("provider/sessions", () => {
 		await storeA.flush();
 
 		const reloaded = new SessionStore({ filePath });
-		expect(reloaded.size).toBe(2);
+		expect(reloaded.keys()).toHaveLength(2);
 		expect(reloaded.get("sid:a@acp")).toEqual({
 			conversationId: "conv-a",
 			updatedAt: 100,
@@ -600,14 +498,14 @@ describe("provider/sessions", () => {
 		afterRotate.clear();
 		await afterRotate.flush();
 		const afterClear = new SessionStore({ filePath });
-		expect(afterClear.size).toBe(0);
+		expect(afterClear.keys()).toEqual([]);
 	});
 
 	it("recovers cleanly from corrupt JSON and narrows invalid entries", () => {
 		const filePath = path.join(tmpDir, "sessions.json");
 		fs.writeFileSync(filePath, "{not-json", "utf8");
 		const corrupt = new SessionStore({ filePath });
-		expect(corrupt.size).toBe(0);
+		expect(corrupt.keys()).toEqual([]);
 
 		fs.writeFileSync(
 			filePath,
@@ -619,7 +517,7 @@ describe("provider/sessions", () => {
 			"utf8",
 		);
 		const narrowed = new SessionStore({ filePath });
-		expect(narrowed.size).toBe(1);
+		expect(narrowed.keys()).toEqual(["good"]);
 		expect(narrowed.get("good")?.conversationId).toBe("c1");
 	});
 });
@@ -713,7 +611,7 @@ describe("provider/digest", () => {
 			compactionHandoff: false,
 			compactionResume: false,
 			isRetryResume: false,
-			isLateBoundDelivery: false,
+			isResultReply: false,
 			isEphemeral: true,
 			toolsDisabled: true,
 		});
@@ -735,7 +633,7 @@ describe("provider/digest", () => {
 			compactionHandoff: false,
 			compactionResume: false,
 			isRetryResume: false,
-			isLateBoundDelivery: false,
+			isResultReply: false,
 			isEphemeral: false,
 			toolsDisabled: false,
 			onOverBudget: (bytes) => {
@@ -836,7 +734,6 @@ describe("provider/digest", () => {
 				messages: tailToolResult,
 				userPrompt: null,
 				hasImages: false,
-				hasLateResults: false,
 				hasBoundConversation: true,
 				isCompactionHandoff: false,
 				isEphemeral: false,
@@ -848,7 +745,6 @@ describe("provider/digest", () => {
 				messages: tailToolResult,
 				userPrompt: null,
 				hasImages: false,
-				hasLateResults: false,
 				hasBoundConversation: false,
 				isCompactionHandoff: true,
 				isEphemeral: false,
@@ -891,7 +787,7 @@ describe("provider/stream", () => {
 			});
 		};
 
-		const streamSimple = createAntigravityStreamSimple({
+		const { streamSimple } = createAntigravityStream({
 			driver,
 			store,
 			entries: FALLBACK_MODELS,
@@ -934,129 +830,6 @@ describe("provider/stream", () => {
 		expect(binding?.sysPromptHash).toBeDefined();
 	});
 
-	it("parks on MCP tool round-trip and resumes parked promise on continuation toolResult pass", async () => {
-		const driver = new FakeTurnDriver();
-		const store = new SessionStore({ filePath: path.join(tmpDir, "sessions.json"), debounceMs: 0 });
-		const roundTrips = new FakeRoundTripBridge();
-
-		const streamSimple = createAntigravityStreamSimple({
-			driver,
-			store,
-			entries: FALLBACK_MODELS,
-			settings: makeSettings(),
-			roundTrips,
-		});
-
-		const model = makeModel();
-		const turn1Messages: Message[] = [userMsg("Read foo.ts", 100)];
-		const stream1 = streamSimple(model, { messages: turn1Messages, tools: [makeTool("read")] }, { sessionId: "sess-rt", cwd: "/work" });
-
-		await new Promise((resolve) => setTimeout(resolve, 10));
-		const turn = driver.turns[0]!;
-		turn.emit({ kind: "thinking", delta: "Need to read foo.ts" });
-
-		const parkedPromise = roundTrips.park({
-			callId: "bridge-call-1",
-			name: "read",
-			arguments: { path: "foo.ts" },
-			kind: "bridge",
-		});
-
-		const events1 = await collectEvents(stream1);
-		const msg1 = await stream1.result();
-		expect(msg1.stopReason).toBe("toolUse");
-		expect(turn.paused).toBe(1);
-		expect(events1.some((e) => e.type === "toolcall_start")).toBe(true);
-		expect(events1.some((e) => e.type === "toolcall_end")).toBe(true);
-		const tcBlock = msg1.content.find((b) => b.type === "toolCall");
-		expect(tcBlock).toEqual({
-			type: "toolCall",
-			id: "bridge-call-1",
-			name: "read",
-			arguments: { path: "foo.ts" },
-		});
-
-		const key = makeSessionKey({ sessionId: "sess-rt", cwd: "/work" });
-		expect(store.get(key)?.conversationId).toBe("conv-1");
-
-		turn.emit({ kind: "text", delta: "Buffered before reattach. " });
-
-		const img: PromptImageBlock = { data: "AAAA", mimeType: "image/png" };
-		const turn2Messages: Message[] = [
-			...turn1Messages,
-			msg1,
-			toolResultMsg("bridge-call-1", "read", "export const x = 42;", false, 200, [img]),
-		];
-		const stream2 = streamSimple(model, { messages: turn2Messages, tools: [makeTool("read")] }, { sessionId: "sess-rt", cwd: "/work" });
-
-		const resolvedPayload = await parkedPromise;
-		expect(resolvedPayload).toEqual({
-			text: "export const x = 42;",
-			isError: false,
-			images: [img],
-		});
-		expect(turn.resumed).toBe(1);
-		expect(driver.turns.length).toBe(1);
-
-		turn.emit({ kind: "text", delta: "The answer is 42." });
-		turn.settle({ status: "OK", conversationId: "conv-1" });
-
-		const msg2 = await stream2.result();
-		expect(msg2.stopReason).toBe("stop");
-		expect(msg2.content).toEqual([{ type: "text", text: "Buffered before reattach. The answer is 42." }]);
-		expect(store.get(key)?.watermark).toBe(3);
-	});
-
-	it("handles approval round-trip park and deny/allow resolution", async () => {
-		const driver = new FakeTurnDriver();
-		const store = new SessionStore({ filePath: path.join(tmpDir, "sessions.json"), debounceMs: 0 });
-		const roundTrips = new FakeRoundTripBridge();
-
-		const streamSimple = createAntigravityStreamSimple({
-			driver,
-			store,
-			entries: FALLBACK_MODELS,
-			settings: makeSettings(),
-			roundTrips,
-		});
-
-		const model = makeModel();
-		const messages: Message[] = [userMsg("Run build", 10)];
-		const stream1 = streamSimple(
-			model,
-			{ messages, tools: [makeTool("antigravity_native_approval")] },
-			{ sessionId: "sess-app", cwd: "/work" },
-		);
-		await new Promise((resolve) => setTimeout(resolve, 10));
-
-		const approvalPromise = roundTrips.park({
-			callId: "ticket-9",
-			name: "antigravity_native_approval",
-			arguments: { ticket: "ticket-9", tool: "run_command", command: "rm -rf /tmp/foo" },
-			kind: "approval",
-		});
-
-		const msg1 = await stream1.result();
-		expect(msg1.stopReason).toBe("toolUse");
-
-		const stream2 = streamSimple(
-			model,
-			{
-				messages: [...messages, msg1, toolResultMsg("ticket-9", "antigravity_native_approval", "User denied", true, 20)],
-				tools: [makeTool("antigravity_native_approval")],
-			},
-			{ sessionId: "sess-app", cwd: "/work" },
-		);
-		const decision = await approvalPromise;
-		expect(decision.isError).toBe(true);
-		expect(decision.text).toBe("User denied");
-
-		driver.turns[0]!.emit({ kind: "text", delta: "Understood, skipping command." });
-		driver.turns[0]!.settle({ status: "OK", conversationId: "conv-1" });
-		const msg2 = await stream2.result();
-		expect(msg2.stopReason).toBe("stop");
-	});
-
 	it("prevents multi-inference billing inflation via derived contextTokens and overflow clamping", async () => {
 		const driver = new FakeTurnDriver();
 		const store = new SessionStore({ filePath: path.join(tmpDir, "sessions.json"), debounceMs: 0 });
@@ -1073,7 +846,7 @@ describe("provider/stream", () => {
 			});
 		};
 
-		const streamSimple = createAntigravityStreamSimple({
+		const { streamSimple } = createAntigravityStream({
 			driver,
 			store,
 			entries: FALLBACK_MODELS,
@@ -1102,16 +875,14 @@ describe("provider/stream", () => {
 	it("keeps ephemeral calls isolated and enforces toolChoice: none", async () => {
 		const driver = new FakeTurnDriver();
 		const store = new SessionStore({ filePath: path.join(tmpDir, "sessions.json"), debounceMs: 0 });
-		const roundTrips = new FakeRoundTripBridge();
 		const key = makeSessionKey({ sessionId: "sess-iso", cwd: "/work" });
 		store.set(key, { conversationId: "conv-main", updatedAt: 1, watermark: 2 });
 
-		const streamSimple = createAntigravityStreamSimple({
+		const { streamSimple } = createAntigravityStream({
 			driver,
 			store,
 			entries: FALLBACK_MODELS,
 			settings: makeSettings(),
-			roundTrips,
 		});
 
 		const stream = streamSimple(
@@ -1124,15 +895,6 @@ describe("provider/stream", () => {
 		const turn = driver.turns[0]!;
 		expect(turn.request.conversationId).toBeUndefined();
 		expect(turn.request.prompt).toContain(TOOLS_DISABLED_NOTE);
-
-		const refused = await roundTrips.park({
-			callId: "c-refuse",
-			name: "read",
-			arguments: { path: "x" },
-			kind: "bridge",
-		});
-		expect(refused.isError).toBe(true);
-		expect(refused.text).toBe(TOOLS_DISABLED_RESULT);
 
 		turn.emit({ kind: "text", delta: "Summary text" });
 		turn.settle({ status: "OK", conversationId: "conv-ephemeral" });
@@ -1153,7 +915,7 @@ describe("provider/stream", () => {
 			turn.settle({ status: "OK", conversationId: turn.request.conversationId ?? "conv-new" });
 		};
 
-		const streamSimple = createAntigravityStreamSimple({
+		const { streamSimple } = createAntigravityStream({
 			driver,
 			store,
 			entries: FALLBACK_MODELS,
@@ -1163,11 +925,7 @@ describe("provider/stream", () => {
 		const retryStream = streamSimple(
 			makeModel(),
 			{
-				messages: [
-					userMsg("task", 1),
-					assistantMsg("", "antigravity", 2, [{ id: "t1", name: "bash", arguments: {} }]),
-					toolResultMsg("t1", "bash", "done", false, 3),
-				],
+				messages: [userMsg("task", 1), assistantMsg("", "antigravity", 2)],
 				tools: [makeTool("bash")],
 			},
 			{ sessionId: "sess-retry", cwd: "/work" },
@@ -1196,7 +954,7 @@ describe("provider/stream", () => {
 		expect(driver.requests[1]!.resources?.[0]?.text).toContain("Work state");
 	});
 
-	it("supports inline trace vs cards callback for native steps and path canonicalization", async () => {
+	it("supports inline trace vs cards callback for native steps", async () => {
 		const driver = new FakeTurnDriver();
 		const store = new SessionStore({ filePath: path.join(tmpDir, "sessions.json"), debounceMs: 0 });
 		let nativeStepsMode: "inline" | "cards" = "inline";
@@ -1208,19 +966,18 @@ describe("provider/stream", () => {
 				callId: "n1",
 				name: "edit_file",
 				status: "completed",
-				path: "/staged/home/file.ts",
+				path: "/work/file.ts",
 				diff: "-old\n+new",
 			});
 			turn.emit({ kind: "text", delta: "Edited" });
 			turn.settle({ status: "OK", conversationId: "conv-steps" });
 		};
 
-		const streamSimple = createAntigravityStreamSimple({
+		const { streamSimple } = createAntigravityStream({
 			driver,
 			store,
 			entries: FALLBACK_MODELS,
 			settings: () => makeSettings({ nativeSteps: nativeStepsMode }),
-			canonicalizePath: (p) => p.replace("/staged/home", "~/.gemini"),
 			onNativeEvent: (ev) => cards.push(ev),
 		});
 
@@ -1232,7 +989,7 @@ describe("provider/stream", () => {
 		const thinkingBlock = inlineRes.content.find((b) => b.type === "thinking");
 		expect(thinkingBlock?.type).toBe("thinking");
 		if (thinkingBlock?.type === "thinking") {
-			expect(thinkingBlock.thinking).toContain("~/.gemini/file.ts");
+			expect(thinkingBlock.thinking).toContain("/work/file.ts");
 			expect(thinkingBlock.thinking).toContain("```diff");
 		}
 		expect(cards.length).toBe(0);
@@ -1245,20 +1002,18 @@ describe("provider/stream", () => {
 		).result();
 		expect(cardsRes.content.some((b) => b.type === "thinking")).toBe(false);
 		expect(cards.length).toBe(1);
-		expect(cards[0]!.path).toBe("~/.gemini/file.ts");
+		expect(cards[0]!.path).toBe("/work/file.ts");
 	});
 
-	it("handles pre-aborted signals, mid-stream abort, and compaction preemption", async () => {
+	it("handles pre-aborted signals and mid-stream abort, and strips injected system messages", async () => {
 		const driver = new FakeTurnDriver();
 		const store = new SessionStore({ filePath: path.join(tmpDir, "sessions.json"), debounceMs: 0 });
-		const roundTrips = new FakeRoundTripBridge();
 
-		const streamSimple = createAntigravityStreamSimple({
+		const { streamSimple } = createAntigravityStream({
 			driver,
 			store,
 			entries: FALLBACK_MODELS,
 			settings: makeSettings(),
-			roundTrips,
 		});
 
 		const preAborted = new AbortController();
@@ -1283,24 +1038,6 @@ describe("provider/stream", () => {
 		expect(midResult.stopReason).toBe("aborted");
 		expect(driver.turns[0]!.abortedReasons.length).toBe(1);
 		driver.turns[0]!.settle({ status: "ABORTED", aborted: true });
-
-		const preemptTurn = await driver.run({
-			prompt: "long",
-			cwd: "/work",
-			model: "gemini-4-hydrogen",
-			turnTimeoutMs: 60_000,
-			inactivityTimeoutMs: 30_000,
-			onActivity: () => {},
-		});
-		expect(await preemptParkedTurnForCompaction(driver, roundTrips)).toBe(false);
-
-		void roundTrips.park({ callId: "esc-1", name: "bash", arguments: {}, kind: "bridge" }, true);
-		expect(await preemptParkedTurnForCompaction(driver, roundTrips)).toBe(false);
-
-		void roundTrips.park({ callId: "blk-1", name: "read", arguments: {}, kind: "bridge" }, false);
-		expect(await preemptParkedTurnForCompaction(driver, roundTrips)).toBe(true);
-		expect(driver.closeCalls[0]).toEqual({ mode: "recycle", reason: COMPACTION_PREEMPT_CAUSE });
-		expect((await preemptTurn.outcome).status).toBe("ERROR");
 
 		const sanitizer = new StreamSanitizer();
 		const combined =
@@ -1356,7 +1093,7 @@ describe("provider/stream", () => {
 			turn.settle({ status: "OK", conversationId: turn.request.conversationId ?? "conv-sync" });
 		};
 
-		const streamSimple = createAntigravityStreamSimple({
+		const { streamSimple } = createAntigravityStream({
 			driver,
 			store,
 			entries: FALLBACK_MODELS,
@@ -1423,7 +1160,7 @@ describe("provider/stream", () => {
 		).result();
 		expect(driver.requests[2]!.resources?.[0]?.uri).toContain("context-digest");
 
-		const key = makeSessionKey({ sessionId: "sess-sync", cwd: "/work", lean: false });
+		const key = makeSessionKey({ sessionId: "sess-sync", cwd: "/work" });
 		store.rotateOnCompaction(key);
 		await streamSimple(
 			makeModel(),
@@ -1439,12 +1176,11 @@ describe("provider/stream", () => {
 		expect(driver.requests[3]!.resources?.[0]?.uri).toBe(SYNC_HISTORY_URI);
 	});
 
-	it("appends promptAppend to system prompt, detects native background launches, and forwards all activities to onSubagentActivity", async () => {
+	it("appends promptAppend to system prompt and detects native background launches", async () => {
 		const driver = new FakeTurnDriver();
 		const store = new SessionStore({ filePath: path.join(tmpDir, "sessions.json"), debounceMs: 0 });
 		let appendTextValue: string | undefined = "Extra workspace rule A.";
 		const bgEvents: NativeBackgroundInfo[] = [];
-		const subagentActivities: DriverActivity[] = [];
 
 		driver.autoBehavior = (turn) => {
 			turn.emit({ kind: "thinking", delta: "planning" });
@@ -1461,14 +1197,13 @@ describe("provider/stream", () => {
 			turn.settle({ status: "OK", conversationId: "conv-bg" });
 		};
 
-		const streamSimple = createAntigravityStreamSimple({
+		const { streamSimple } = createAntigravityStream({
 			driver,
 			store,
 			entries: FALLBACK_MODELS,
 			settings: makeSettings({ backgroundWatch: true }),
 			promptAppend: () => appendTextValue,
 			onNativeBackground: (info) => bgEvents.push(info),
-			onSubagentActivity: (activity) => subagentActivities.push(activity),
 		});
 
 		await streamSimple(
@@ -1486,7 +1221,6 @@ describe("provider/stream", () => {
 		expect(bgEvents).toHaveLength(1);
 		expect(bgEvents[0]!.conversationId).toBe("conv-bg");
 		expect(bgEvents[0]!.turnStartMs).toBeGreaterThan(0);
-		expect(subagentActivities.map((a) => a.kind)).toEqual(["thinking", "tool_call", "text", "usage"]);
 
 		appendTextValue = "Extra workspace rule B.";
 		driver.autoBehavior = (turn) => {

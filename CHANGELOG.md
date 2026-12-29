@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed agy's access to `omp` tools and skills, with the `bridgeTools` and `leanAgent` settings and `direct-tools.txt`.
+- Removed the approval gate, with the `approvalsGateMode`, `approvalsMode` and `readOnly` settings; agy's permission requests are approved at once.
+- Removed `agy_web_search` and `agy_read_url`, with the `webTools` setting.
+- Removed the `/agy` command; change settings in `/settings` → Plugins or with `omp plugin config`.
+
+### Added
+
+- Added the `agy` agent, so `task` and `fork_task` can give work to Antigravity as a subagent. It needs the `@omp-antigravity-bridge` role bound to an `antigravity/…` model and is refused otherwise.
+- Added two-way messages between `omp` agents and agy: messages from the agent that started it reach agy while it works, and agy answers with `SendMessage`.
+- Added `AskOmp`, an MCP server that lets agy ask a separate `omp` process and continue the conversation.
+
+### Changed
+
+- Updated the shared copy of `host-stub.ts` to oh-my-omp/shared@c96d107.
+
 ## [0.3.2] - 2026-12-26
 
 ### Changed
