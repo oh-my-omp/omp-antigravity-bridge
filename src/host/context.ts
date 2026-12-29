@@ -2,16 +2,9 @@ import type { Context } from "@oh-my-pi/pi-ai";
 
 export const OMP_DEFAULT_PROMPT_IDENTITY = "You are omp's trusted coding assistant.";
 
-export const OMP_SKILLS_INTRO =
-	"Skills: when a skill below matches the task, call the `activate_skill` tool with its name first; it returns the skill's instructions.";
-
 export const OMP_COMPACTION_PREFIXES: readonly string[] = ["Prior model work/tool state available.", "Context replaced. The <handoff>"];
 
 export const OMP_BRANCH_SUMMARY_PREFIX = "Branch-return summary:";
-
-export interface OmpPromptOptions {
-	readonly skillsTool: boolean;
-}
 
 const MCP_MOUNT_NOTICE_BULLET = /^- `mcp__[^`]+`(?:[\s—–-]|$)/;
 const MCP_MOUNT_NOTICE_UNAVAILABLE = /^Unavailable\b/;
@@ -110,16 +103,12 @@ export function compactOmpUserMessageText(text: string): string {
 			kept.push(line);
 		}
 		if (mcpCount === 0) return block;
-		kept.splice(
-			insertAt,
-			0,
-			`- (${mcpCount} mounted MCP tool commands omitted; use \`bridge_tool_info\` / \`bridge_call_tool\` or run \`<tool-name> --help\` via bash)`,
-		);
+		kept.splice(insertAt, 0, `- (${mcpCount} mounted MCP tool commands omitted)`);
 		return kept.join("\n");
 	});
 }
 
-export function normalizeOmpSystemPrompt(systemPrompt: string | readonly string[] | undefined, opts: OmpPromptOptions): string {
+export function normalizeOmpSystemPrompt(systemPrompt: string | readonly string[] | undefined): string {
 	if (systemPrompt === undefined) return "";
 	const parts = typeof systemPrompt === "string" ? [systemPrompt] : systemPrompt;
 	const body = parts[0] ?? "";
@@ -128,31 +117,16 @@ export function normalizeOmpSystemPrompt(systemPrompt: string | readonly string[
 	const afterBody = (projectIdx < 0 ? parts.slice(1) : parts.slice(projectIdx + 1)).map(stripMcpToolCommandsSection);
 	const project = projectIdx < 0 ? { blocks: [], append: "" } : projectPromptParts(parts[projectIdx] ?? "");
 	const append = stripMcpToolCommandsSection(project.append);
-	const skills = opts.skillsTool ? lineBlock(body, "skills") : undefined;
 	const genericRules = lineBlock(body, "generic-rules");
-	return [...project.blocks, skills ? `${OMP_SKILLS_INTRO}\n${skills}` : undefined, genericRules, append, ...afterBody]
+	return [...project.blocks, genericRules, append, ...afterBody]
 		.filter((part): part is string => typeof part === "string" && part.length > 0)
 		.join("\n\n");
 }
 
-export function extractContextSystemPrompt(context: Context, opts: OmpPromptOptions): string | undefined {
+export function extractContextSystemPrompt(context: Context): string | undefined {
 	const raw = context.systemPrompt;
 	if (!raw || raw.length === 0) return undefined;
 	const joined = raw.join("\n\n");
 	if (!joined.trim()) return undefined;
-	return normalizeOmpSystemPrompt(raw, opts);
-}
-
-export function extractContextToolNames(context: Context): string[] {
-	const tools = context.tools;
-	if (!Array.isArray(tools)) return [];
-	const names: string[] = [];
-	const seen = new Set<string>();
-	for (const tool of tools) {
-		const name = tool.name.trim();
-		if (!name || seen.has(name)) continue;
-		seen.add(name);
-		names.push(name);
-	}
-	return names;
+	return normalizeOmpSystemPrompt(raw);
 }

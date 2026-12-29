@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Message } from "@oh-my-pi/pi-ai";
 import type { PromptImageBlock, PromptResourceBlock } from "../contracts.ts";
 
-export const SYNC_HISTORY_URI = "urn:pi-bridge:history:v1";
+export const SYNC_HISTORY_URI = "urn:omp-antigravity-bridge:history:v1";
 export const SYNC_IMAGE_BUDGET_BYTES = 3 * 1024 * 1024;
 export const SYNC_FRAME_MARGIN_BYTES = 16 * 1024;
 

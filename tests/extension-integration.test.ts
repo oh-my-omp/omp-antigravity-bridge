@@ -6,31 +6,23 @@ import type { SessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessageEvent, Context, Model } from "@oh-my-pi/pi-ai";
 import {
 	type ExtensionAPI,
-	type ExtensionCommandContext,
 	type ExtensionContext,
-	type ExtensionUIContext,
 	type ProviderConfig,
 	type SessionBeforeCompactEvent,
 	type SessionCompactEvent,
 	SessionManager,
-	Settings,
 } from "@oh-my-pi/pi-coding-agent";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
-import { approvalTargetKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type AntigravityBridgeOverrides, createAntigravityBridgeExtension } from "../index.ts";
-import { stubExtensionApi, stubExtensionContext, UnstubbedHostMember } from "../omomp-shared/host-stub.ts";
-import { gateHooksStaged } from "../src/bridge/approval-hook.ts";
-import { OMP_APPROVAL_TOOL_NAME } from "../src/bridge/approval-tool.ts";
-import { approvalHookScriptPath, bridgeRealm, pidTag, resetRealmForTests } from "../src/bridge/realm.ts";
-import type { DriverActivity, DriverSnapshot, DriverState, TurnDriver, TurnHandle, TurnOutcome, TurnRequest } from "../src/contracts.ts";
+import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
+import { bridgeRealm, resetRealmForTests } from "../src/bridge/realm.ts";
+import type { DriverActivity, TurnDriver, TurnHandle, TurnOutcome, TurnRequest } from "../src/contracts.ts";
 import { ANTIGRAVITY_API, FALLBACK_MODELS } from "../src/provider/models.ts";
 import { makeSessionKey, SessionStore } from "../src/provider/sessions.ts";
 import { createNativeFileOps, NATIVE_EVENT_CARD } from "../src/view/cards.ts";
-
-type CommandHandler = Parameters<ExtensionAPI["registerCommand"]>[1]["handler"];
 
 const tempDirs: string[] = [];
 
@@ -60,21 +52,9 @@ class FakeTurnDriver implements TurnDriver {
 	readonly requests: TurnRequest[] = [];
 	readonly closeReasons: Array<{ mode: "recycle" | "shutdown"; reason: string }> = [];
 	#turns: FakeTurnSpec[];
-	#activeHandle: TurnHandle | null = null;
-	#conversationId: string | undefined;
-	#turnCount = 0;
-	#state: DriverState = "idle";
 
 	constructor(turns: readonly FakeTurnSpec[] = []) {
 		this.#turns = [...turns];
-	}
-
-	get state(): DriverState {
-		return this.#state;
-	}
-
-	get activeHandle(): TurnHandle | null {
-		return this.#activeHandle;
 	}
 
 	async run(request: TurnRequest): Promise<TurnHandle> {
@@ -83,20 +63,15 @@ class FakeTurnDriver implements TurnDriver {
 			conversationId: "conv-default",
 			activities: [{ kind: "text", delta: "ok" }],
 		};
-		this.#turnCount += 1;
-		this.#conversationId = spec.conversationId;
-		this.#state = "running";
 
 		const deferred = Promise.withResolvers<TurnOutcome>();
 		const handle: TurnHandle = {
 			outcome: deferred.promise,
 			conversationId: () => spec.conversationId,
-			pauseTimeouts: () => {},
-			resumeTimeouts: () => {},
+			prompted: Promise.resolve(),
+			steer: () => false,
 			abort: () => {},
 		};
-		this.#activeHandle = handle;
-
 		queueMicrotask(() => {
 			for (const activity of spec.activities) {
 				request.onActivity(activity);
@@ -106,8 +81,6 @@ class FakeTurnDriver implements TurnDriver {
 				conversationId: spec.conversationId,
 				error: spec.error,
 			};
-			this.#activeHandle = null;
-			this.#state = "idle";
 			this.onTurnEnd?.(outcome);
 			deferred.resolve(outcome);
 		});
@@ -117,22 +90,6 @@ class FakeTurnDriver implements TurnDriver {
 
 	async close(mode: "recycle" | "shutdown", reason: string): Promise<void> {
 		this.closeReasons.push({ mode, reason });
-		this.#activeHandle = null;
-		this.#state = "closed";
-	}
-
-	snapshot(): DriverSnapshot {
-		return {
-			state: this.#state,
-			conversationId: this.#conversationId,
-			stats: {
-				spawns: this.#turnCount > 0 ? 1 : 0,
-				turns: this.#turnCount,
-				reused: Math.max(0, this.#turnCount - 1),
-				reconnects: 0,
-			},
-			lifecycle: [],
-		};
 	}
 }
 
@@ -168,7 +125,6 @@ function makeContext(userText: string): Context {
 
 interface ExtensionHarness {
 	readonly providers: Map<string, ProviderConfig>;
-	readonly commands: Map<string, CommandHandler>;
 	readonly getTool: (name: string) => ReturnType<Awaited<ReturnType<typeof loadExtensionFromFactory>>["tools"]["get"]>;
 	readonly emitSessionStart: (ctx: ExtensionContext) => Promise<void>;
 	readonly emitSessionBeforeCompact: (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => Promise<void>;
@@ -176,12 +132,8 @@ interface ExtensionHarness {
 	readonly emitSessionShutdown: (ctx: ExtensionContext) => Promise<void>;
 }
 
-async function mountExtension(
-	overrides: AntigravityBridgeOverrides,
-	settings: Settings = Settings.isolated({ "tools.approvalMode": "write" }),
-): Promise<ExtensionHarness> {
+async function mountExtension(overrides: AntigravityBridgeOverrides): Promise<ExtensionHarness> {
 	const providers = new Map<string, ProviderConfig>();
-	const commands = new Map<string, CommandHandler>();
 
 	const { promise: baseApiPromise, resolve: captureBaseApi } = Promise.withResolvers<ExtensionAPI>();
 	const loaded = await loadExtensionFromFactory(
@@ -195,21 +147,15 @@ async function mountExtension(
 
 	const api = stubExtensionApi({
 		logger: { ...logger, debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
-		pi: { ...baseApi.pi, settings },
 		on: baseApi.on,
 		registerProvider: (name, config) => {
 			providers.set(name, config);
-		},
-		registerCommand: (name, options) => {
-			commands.set(name, options.handler);
 		},
 		registerTool: baseApi.registerTool,
 		registerMessageRenderer: baseApi.registerMessageRenderer,
 		sendMessage: () => {},
 		appendEntry: () => {},
-		getActiveTools: () => [],
 		getAllTools: () => [],
-		getCommands: () => [],
 	});
 
 	await createAntigravityBridgeExtension({
@@ -227,7 +173,6 @@ async function mountExtension(
 
 	return {
 		providers,
-		commands,
 		getTool: (name) => loaded.tools.get(name),
 		emitSessionStart: (ctx) => emit("session_start", { type: "session_start" }, ctx),
 		emitSessionBeforeCompact: (event, ctx) => emit("session_before_compact", event, ctx),
@@ -240,9 +185,6 @@ interface ContextStubOptions {
 	readonly cwd: string;
 	readonly sessionId: string;
 	readonly kind?: "main" | "sub";
-	readonly model?: ExtensionContext["model"];
-	readonly notifications?: string[];
-	readonly statuses?: Map<string, string | undefined>;
 }
 
 function makeSessionManager(cwd: string, sessionId: string): ExtensionContext["sessionManager"] {
@@ -251,43 +193,21 @@ function makeSessionManager(cwd: string, sessionId: string): ExtensionContext["s
 	return manager;
 }
 
-function makeExtensionContext(options: ContextStubOptions): ExtensionCommandContext {
-	const notifications = options.notifications ?? [];
-	const statuses = options.statuses ?? new Map<string, string | undefined>();
-	const ui: ExtensionUIContext = {
-		...createNoOpUIContext(() => false),
-		notify: (message) => {
-			notifications.push(message);
+function makeExtensionContext(options: ContextStubOptions): ExtensionContext {
+	return stubExtensionContext({
+		ui: createNoOpUIContext(() => false),
+		hasUI: true,
+		mode: "tui",
+		cwd: options.cwd,
+		model: undefined,
+		sessionManager: makeSessionManager(options.cwd, options.sessionId),
+		agent: {
+			kind: options.kind ?? "main",
+			id: options.sessionId,
+			name: options.kind === "sub" ? "subagent" : "main",
+			depth: options.kind === "sub" ? 1 : 0,
 		},
-		setStatus: (key, text) => {
-			statuses.set(key, text);
-		},
-	};
-	const unstubbed = (member: string) => () => Promise.reject(new UnstubbedHostMember("ExtensionCommandContext", member));
-	return Object.assign(
-		stubExtensionContext({
-			ui,
-			hasUI: true,
-			mode: "tui",
-			cwd: options.cwd,
-			model: options.model,
-			sessionManager: makeSessionManager(options.cwd, options.sessionId),
-			agent: {
-				kind: options.kind ?? "main",
-				id: options.sessionId,
-				name: options.kind === "sub" ? "subagent" : "main",
-				depth: options.kind === "sub" ? 1 : 0,
-			},
-		}),
-		{
-			waitForIdle: unstubbed("waitForIdle"),
-			newSession: unstubbed("newSession"),
-			branch: unstubbed("branch"),
-			navigateTree: unstubbed("navigateTree"),
-			switchSession: unstubbed("switchSession"),
-			reload: unstubbed("reload"),
-		},
-	);
+	});
 }
 
 describe("antigravity bridge extension integration", () => {
@@ -307,16 +227,11 @@ describe("antigravity bridge extension integration", () => {
 			},
 		]);
 
-		const harness = await mountExtension({
-			agentDir,
-			driver,
-			skipBridgeServer: true,
-		});
+		const harness = await mountExtension({ agentDir, driver });
 
 		const provider = harness.providers.get("antigravity");
 		expect(provider).toBeDefined();
 		expect(provider?.api).toBe(ANTIGRAVITY_API);
-		expect(provider?.streamSimple).toBe(bridgeRealm().streamSimple);
 
 		const ctx = makeExtensionContext({ cwd: sessionCwd, sessionId: "sess-stream-1" });
 		await harness.emitSessionStart(ctx);
@@ -354,63 +269,6 @@ describe("antigravity bridge extension integration", () => {
 		await harness.emitSessionShutdown(ctx);
 	});
 
-	test("attaches real MCP server on session_start, stages approval gate with session ctx.cwd, and tears down cleanly on session_shutdown", async () => {
-		const agentDir = makeTempDir("agy-ext-mcp-agent-");
-		const sessionCwd = makeTempDir("agy-ext-mcp-cwd-");
-		expect(path.resolve(sessionCwd)).not.toBe(path.resolve(process.cwd()));
-
-		const driver = new FakeTurnDriver();
-		const harness = await mountExtension({
-			agentDir,
-			driver,
-			initialSettings: {
-				bridgeTools: "all",
-				approvalsGateMode: "dedicated",
-			},
-		});
-
-		const notifications: string[] = [];
-		const ctx = makeExtensionContext({ cwd: sessionCwd, sessionId: "sess-mcp-1", notifications });
-		await harness.emitSessionStart(ctx);
-
-		const bridgeDir = path.join(agentDir, "antigravity-bridge", "bridge", `realm-${pidTag()}`);
-		const scriptPath = approvalHookScriptPath(path.join(agentDir, "antigravity-bridge", "logs"));
-
-		expect(bridgeRealm().memberCount()).toBe(1);
-		expect(gateHooksStaged(bridgeDir)).toBe(true);
-		expect(fs.existsSync(scriptPath)).toBe(true);
-
-		const agyCommand = harness.commands.get("agy");
-		expect(agyCommand).toBeDefined();
-		await agyCommand?.("status", ctx);
-		const statusOut = notifications.at(-1) ?? "";
-		expect(statusOut).toMatch(/port \d+/);
-
-		const registeredApproval = harness.getTool(OMP_APPROVAL_TOOL_NAME);
-		expect(registeredApproval).toBeDefined();
-		const approvalTool = registeredApproval?.definition;
-		expect(typeof approvalTool?.approvalCacheTargets).toBe("function");
-
-		const relativeTarget = "nested/target.ts";
-		const cacheTargets = approvalTool?.approvalCacheTargets?.({
-			tool: "write_to_file",
-			path: relativeTarget,
-			__agyTicket: "ticket-1",
-		});
-		const expectedSessionKey = approvalTargetKey(sessionCwd, relativeTarget);
-		const processCwdKey = approvalTargetKey(process.cwd(), relativeTarget);
-		expect(expectedSessionKey).toBeDefined();
-		expect(expectedSessionKey).not.toBe(processCwdKey);
-		expect(cacheTargets).toEqual(expectedSessionKey ? [expectedSessionKey] : []);
-
-		await harness.emitSessionShutdown(ctx);
-
-		expect(bridgeRealm().memberCount()).toBe(0);
-		expect(gateHooksStaged(bridgeDir)).toBe(false);
-		expect(fs.existsSync(scriptPath)).toBe(false);
-		expect(driver.closeReasons.some((entry) => entry.mode === "recycle")).toBe(true);
-	});
-
 	test("handles session_before_compact (collectNativeFileOps + claim) and session_compact (rotateOnCompaction)", async () => {
 		const agentDir = makeTempDir("agy-ext-compact-agent-");
 		const mainCwd = makeTempDir("agy-ext-compact-main-");
@@ -420,15 +278,15 @@ describe("antigravity bridge extension integration", () => {
 		const mainDriver = new FakeTurnDriver([{ conversationId: "conv-main", activities: [{ kind: "text", delta: "from-main" }] }]);
 		const subDriver = new FakeTurnDriver([{ conversationId: "conv-sub", activities: [{ kind: "text", delta: "from-sub" }] }]);
 
-		const mainHarness = await mountExtension({ agentDir, driver: mainDriver, store, skipBridgeServer: true });
-		const subHarness = await mountExtension({ agentDir, driver: subDriver, store, skipBridgeServer: true });
+		const mainHarness = await mountExtension({ agentDir, driver: mainDriver, store });
+		const subHarness = await mountExtension({ agentDir, driver: subDriver, store });
 
 		const mainCtx = makeExtensionContext({ cwd: mainCwd, sessionId: "sess-main", kind: "main" });
 		const subCtx = makeExtensionContext({ cwd: subCwd, sessionId: "sess-sub", kind: "sub" });
 		await mainHarness.emitSessionStart(mainCtx);
 		await subHarness.emitSessionStart(subCtx);
 
-		const sessionKey = makeSessionKey({ sessionId: "sess-sub", cwd: subCwd, lean: false });
+		const sessionKey = makeSessionKey({ sessionId: "sess-sub", cwd: subCwd });
 		store.set(sessionKey, { conversationId: "conv-before-compact", updatedAt: Date.now() });
 
 		const fileOps = createNativeFileOps();
@@ -522,93 +380,24 @@ describe("antigravity bridge extension integration", () => {
 		await mainHarness.emitSessionShutdown(mainCtx);
 	});
 
-	test("handles /agy status, /agy clear, /agy subagents, /agy logs, and /agy tools visibility via the registered command handler", async () => {
-		const agentDir = makeTempDir("agy-ext-cmd-agent-");
-		const sessionCwd = makeTempDir("agy-ext-cmd-cwd-");
-		const store = new SessionStore({ agentDir, debounceMs: 0 });
-		store.set("sid:one@acp", { conversationId: "conv-1", updatedAt: Date.now() });
-		store.set("sid:two@acp", { conversationId: "conv-2", updatedAt: Date.now() });
-
-		const driver = new FakeTurnDriver();
-		const harness = await mountExtension({
-			agentDir,
-			driver,
-			store,
-			skipBridgeServer: true,
-			initialSettings: {
-				bridgeTools: "all",
-				nativeSteps: "inline",
-			},
-		});
-
-		const notifications: string[] = [];
-		const ctx = makeExtensionContext({ cwd: sessionCwd, sessionId: "sess-cmd-1", notifications });
-		await harness.emitSessionStart(ctx);
-
-		const agy = harness.commands.get("agy");
-		expect(agy).toBeDefined();
-		if (!agy) return;
-
-		await agy("status", ctx);
-		expect(notifications.at(-1)).toContain("sessions:   2");
-		expect(notifications.at(-1)).toContain("bridge:     all");
-		expect(notifications.at(-1)).toContain("steps:      inline");
-
-		await agy("clear", ctx);
-		expect(notifications.at(-1)).toContain("2");
-		expect(store.size).toBe(0);
-
-		await agy("status", ctx);
-		expect(notifications.at(-1)).toContain("sessions:   0");
-
-		await agy("subagents", ctx);
-		expect(notifications.at(-1)).toBeDefined();
-
-		await agy("logs", ctx);
-		expect(notifications.at(-1)).toContain("Logs directory:");
-
-		await agy("tools hide custom_tool", ctx);
-		await agy("tools list", ctx);
-		expect(notifications.at(-1)).toContain("custom_tool");
-		await agy("tools reset", ctx);
-
-		await harness.emitSessionShutdown(ctx);
-	});
-
-	test("/agy quota names each bucket's reset once, from a real agy --print /usage run", async () => {
-		const agentDir = makeTempDir("agy-ext-quota-agent-");
-		const binDir = makeTempDir("agy-ext-quota-bin-");
-		const binary = path.join(binDir, "agy");
-		const sim = path.join(import.meta.dir, "sim", "agy-sim.ts");
-		fs.writeFileSync(binary, `#!/bin/sh\nexec '${process.execPath}' '${sim}' "$@"\n`, { mode: 0o755 });
-		const harness = await mountExtension({ agentDir, driver: new FakeTurnDriver(), skipBridgeServer: true, initialSettings: { binary } });
-		const notifications: string[] = [];
-		const ctx = makeExtensionContext({ cwd: makeTempDir("agy-ext-quota-cwd-"), sessionId: "sess-quota", notifications });
-		await harness.emitSessionStart(ctx);
-
-		await harness.commands.get("agy")?.("quota", ctx);
-		const report = notifications.at(-1) ?? "";
-		expect(report).toMatch(/75% Daily requests · resets \d\d:\d\d(?: on \d+ \w+)?$/m);
-		expect(report).not.toContain("resets resets");
-
-		await harness.emitSessionShutdown(ctx);
-	});
-
 	test("registers tools from the project's plugin settings, not only from env", async () => {
-		const agentDir = makeTempDir("agy-ext-web-agent-");
-		const projectDir = makeTempDir("agy-ext-web-project-");
+		const agentDir = makeTempDir("agy-ext-settings-agent-");
+		const defaultDir = makeTempDir("agy-ext-settings-default-");
+		const projectDir = makeTempDir("agy-ext-settings-project-");
 		fs.mkdirSync(path.join(projectDir, ".omp"));
 		fs.writeFileSync(
 			path.join(projectDir, ".omp", "plugin-overrides.json"),
-			JSON.stringify({ settings: { "omp-antigravity-bridge": { webTools: true, askTool: false } } }),
+			JSON.stringify({ settings: { "omp-antigravity-bridge": { askTool: false } } }),
 		);
 		const previousCwd = process.cwd();
-		process.chdir(projectDir);
 		try {
-			const harness = await mountExtension({ agentDir, driver: new FakeTurnDriver(), skipBridgeServer: true });
-			expect(harness.getTool("agy_web_search")).toBeDefined();
-			expect(harness.getTool("agy_read_url")).toBeDefined();
-			expect(harness.getTool("AskAntigravity")).toBeUndefined();
+			process.chdir(defaultDir);
+			const defaults = await mountExtension({ agentDir, driver: new FakeTurnDriver() });
+			expect(defaults.getTool("AskAntigravity")).toBeDefined();
+
+			process.chdir(projectDir);
+			const configured = await mountExtension({ agentDir, driver: new FakeTurnDriver() });
+			expect(configured.getTool("AskAntigravity")).toBeUndefined();
 		} finally {
 			process.chdir(previousCwd);
 		}

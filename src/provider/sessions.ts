@@ -10,7 +10,6 @@ export interface StoredSessionBinding extends SessionBinding {
 export interface SessionKeyInput {
 	readonly sessionId?: string;
 	readonly cwd: string;
-	readonly lean?: boolean;
 }
 
 export interface SessionStoreOptions {
@@ -29,7 +28,7 @@ export function defaultSessionStorePath(agentDir?: string): string {
 
 export function makeSessionKey(input: SessionKeyInput): string {
 	const base = input.sessionId && input.sessionId.length > 0 ? `sid:${input.sessionId}` : `cwd:${input.cwd}`;
-	return `${base}@acp${input.lean ? "@lean" : ""}`;
+	return `${base}@acp`;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -91,10 +90,6 @@ export class SessionStore {
 
 	get filePath(): string {
 		return this.#filePath;
-	}
-
-	get size(): number {
-		return Object.keys(this.#cache).length;
 	}
 
 	keys(): readonly string[] {

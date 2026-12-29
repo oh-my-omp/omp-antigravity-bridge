@@ -4,6 +4,7 @@ import {
 	type AssistantMessageEventStream,
 	type Context,
 	createAssistantMessageEventStream,
+	type LiveSteering,
 	type Message,
 	type Model,
 	type SimpleStreamOptions,
@@ -35,56 +36,32 @@ import {
 	extractTrailingUserRun,
 	findLastCompactionIdx,
 	isEphemeralCall,
+	isUserLikeRole,
 	planAcpPromptPackage,
 	resolveRetryResume,
 	type SysPromptPlan,
-	TOOLS_DISABLED_RESULT,
 } from "./digest.ts";
 import { SYNC_IMAGE_BUDGET_BYTES } from "./history-sync.ts";
 import { resolveModelAndEffort } from "./models.ts";
 import { makeSessionKey, type SessionStore, type StoredSessionBinding } from "./sessions.ts";
 
-export const COMPACTION_PREEMPT_CAUSE = "compaction";
 export const START_SYSTEM_MESSAGE_MARKER = "The following is a <SYSTEM_MESSAGE>";
 export const END_SYSTEM_MESSAGE_MARKER = "</SYSTEM_MESSAGE>";
 
 const SYSTEM_MESSAGE_RE = /(?:\r?\n)?The following is a <SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>(?:\r?\n)?/g;
-const DEFAULT_PREEMPT_CLOSE_TIMEOUT_MS = 5_000;
+const EMPTY_CLAIM_BACKOFF_MS = 25;
 const MS_PER_MINUTE = 60_000;
+const OWN_PROVIDER = "antigravity";
 
-export interface ParkedToolCall {
+export interface SubmittedResult {
 	readonly callId: string;
 	readonly name: string;
 	readonly arguments: Readonly<Record<string, unknown>>;
-	readonly kind: "bridge" | "approval";
 }
 
-export interface LateToolResult {
-	readonly callId?: string;
-	readonly name: string;
-	readonly reason: string;
-	readonly text: string;
-	readonly isError: boolean;
-	readonly images?: readonly PromptImageBlock[];
-}
-
-export interface CollectedToolResult {
-	readonly toolCallId: string;
-	readonly text: string;
-	readonly isError: boolean;
-	readonly images: readonly PromptImageBlock[];
-}
-
-export interface RoundTripBridge {
-	readonly pendingIds: readonly string[];
-	readonly deadIds?: readonly string[];
-	subscribeParked?(listener: (call: ParkedToolCall) => void): () => void;
-	isEscalated?(callId: string): boolean;
-	resolve(toolCallId: string, text: string, isError: boolean, images?: readonly PromptImageBlock[]): boolean;
-	consumeDead?(toolCallId: string): { readonly name: string; readonly reason: string } | undefined;
-	claimAllUndelivered?(): readonly LateToolResult[];
-	unclaim?(callId: string): void;
-	failAll?(reason: string): void;
+export interface AntigravityStream {
+	readonly streamSimple: BridgeStreamSimple;
+	abandonDetachedTurn(): void;
 }
 
 export interface AntigravityStreamDeps {
@@ -92,27 +69,18 @@ export interface AntigravityStreamDeps {
 	readonly store: SessionStore;
 	readonly entries: readonly AgyModelEntry[] | (() => readonly AgyModelEntry[]);
 	readonly settings: BridgeSettings | (() => BridgeSettings);
-	readonly roundTrips?: RoundTripBridge;
+	readonly onRequest?: (context: Context) => Promise<void> | void;
+	readonly takeSubmittedResults?: () => readonly SubmittedResult[];
 	readonly resolveCwd?: () => string;
 	readonly normalizeSystemPrompt?: (context: Context) => string | undefined;
 	readonly compactUserText?: (text: string) => string;
-	readonly canonicalizePath?: (value: string) => string;
 	readonly redact?: (text: string) => string;
-	readonly hasActiveTool?: (name: string) => boolean;
-	readonly catalogHasTool?: (name: string) => boolean;
 	readonly onNativeStep?: (event: NativeDisplayEvent, mode: NativeStepsMode) => string | undefined;
 	readonly onNativeEvent?: (event: NativeDisplayEvent) => void;
 	readonly onNativeBackground?: (info: NativeBackgroundInfo) => void;
-	readonly onSubagentActivity?: (activity: DriverActivity) => void;
 	readonly promptAppend?: () => string | undefined;
-	readonly gateUnavailable?: () => string | undefined;
 	readonly log?: BridgeLogFn;
 	readonly ownProvider?: string;
-}
-
-export interface PreemptCompactionOptions {
-	readonly closeTimeoutMs?: number;
-	readonly log?: BridgeLogFn;
 }
 
 interface BlockState {
@@ -126,21 +94,25 @@ interface BlockState {
 interface StreamAttachment {
 	readonly stream: AssistantMessageEventStream;
 	readonly blocks: BlockState;
-	readonly onPark: (call: ParkedToolCall) => void;
 	readonly onOutcome: (outcome: TurnOutcome) => void;
 }
+
+type AttachmentEnd =
+	| { readonly kind: "outcome"; readonly outcome: TurnOutcome }
+	| { readonly kind: "steered"; readonly timestamps: readonly number[] }
+	| { readonly kind: "abort" };
 
 interface ActiveTurnSession {
 	readonly handle: TurnHandle;
 	readonly key: string;
 	readonly ephemeral: boolean;
-	readonly toolsDisabled: boolean;
-	readonly isContinuationBase: boolean;
+	readonly compactionHandoff: boolean;
 	readonly existing: StoredSessionBinding | undefined;
 	readonly sysPlan: SysPromptPlan;
 	readonly nativeSteps: NativeStepsMode;
 	readonly backgroundWatch: boolean;
 	readonly turnStartMs: number;
+	readonly digestDropped: boolean;
 	nativeBackgroundLaunched: boolean;
 	nativeBackgroundNotified: boolean;
 	nextCount: number;
@@ -151,11 +123,8 @@ interface ActiveTurnSession {
 	latestUsage: UsageCounters | undefined;
 	readonly sanitizer: StreamSanitizer;
 	readonly bufferedActivities: DriverActivity[];
-	readonly queuedParks: ParkedToolCall[];
 	attached: StreamAttachment | null;
-	settled: boolean;
 	settledOutcome?: TurnOutcome;
-	unsubscribeParked?: () => void;
 }
 
 export function sanitizeSystemMessage(text: string): string {
@@ -344,66 +313,50 @@ export function formatNativeStepTrace(event: NativeDisplayEvent): string {
 	return head;
 }
 
-export function collectToolResults(messages: readonly Message[], pendingIds: readonly string[]): CollectedToolResult[] {
-	if (pendingIds.length === 0) return [];
-	const pending = new Set(pendingIds);
-	const out: CollectedToolResult[] = [];
-	for (const message of messages) {
-		if (message.role !== "toolResult") continue;
-		if (!pending.has(message.toolCallId)) continue;
-		out.push({
-			toolCallId: message.toolCallId,
-			text: blocksToText(message.content).trim(),
-			isError: message.isError === true,
-			images: extractImagesFromContent(message.content),
-		});
+export function submittedResultReply(messages: readonly Message[], ownProvider: string = OWN_PROVIDER): string | undefined {
+	const last = messages.findLastIndex((message) => message.role === "assistant");
+	const submitter = messages[last];
+	if (submitter?.role !== "assistant" || submitter.provider !== ownProvider) return undefined;
+	const since = messages.slice(last + 1);
+	const results = since.filter((message) => message.role === "toolResult");
+	if (results.length === 0) return undefined;
+	if (results.length < since.length && !results.some((result) => result.isError)) return undefined;
+	return results
+		.map((result) => {
+			const outcome = result.isError ? "was not accepted" : "was recorded";
+			return `The result you submitted with ${result.toolName} ${outcome}:\n${blocksToText(result.content).trim()}`;
+		})
+		.join("\n\n");
+}
+
+function messagesBesideSteer(messages: readonly Message[], timestamps: readonly number[]): readonly Message[] | undefined {
+	const run = messages.slice(messages.findLastIndex((message) => !isUserLikeRole(message.role)) + 1);
+	const beside = run.filter((message) => !timestamps.includes(message.timestamp));
+	return beside.length < run.length ? beside : undefined;
+}
+
+async function pumpSteering(source: LiveSteering, handle: TurnHandle, signal: AbortSignal): Promise<readonly number[] | undefined> {
+	await handle.prompted;
+	while (!signal.aborted) {
+		await source.wait(signal);
+		if (signal.aborted) return undefined;
+		const claim = await source.claim(signal);
+		if (!claim) {
+			await Bun.sleep(EMPTY_CLAIM_BACKOFF_MS);
+			continue;
+		}
+		const prompt = claim.messages
+			.map((message) => blocksToText(message.content).trim())
+			.filter((text) => text.length > 0)
+			.join("\n\n");
+		if (signal.aborted || prompt.length === 0 || !handle.steer(prompt)) {
+			claim.reject();
+			return undefined;
+		}
+		claim.accept();
+		return claim.messages.map((message) => message.timestamp);
 	}
-	return out;
-}
-
-export function buildLateResultPrompt(late: readonly LateToolResult[], userPrompt?: string): string {
-	const blocks = late.map((item) =>
-		[
-			`OMP tool "${item.name}": ${item.reason}.`,
-			item.isError ? "The tool reported an error:" : "Result:",
-			item.text.trim() || "(no output)",
-		].join("\n"),
-	);
-	const header = "Late tool delivery: treat the following as the results of your earlier tool calls.";
-	const body = [header, ...blocks].join("\n\n");
-	return userPrompt ? `${body}\n\n${userPrompt}` : body;
-}
-
-export function turnBlockedOnPi(roundTrips: Pick<RoundTripBridge, "pendingIds" | "isEscalated"> | undefined): boolean {
-	if (!roundTrips) return false;
-	return roundTrips.pendingIds.some((id) => !(roundTrips.isEscalated?.(id) ?? false));
-}
-
-export async function preemptParkedTurnForCompaction(
-	driver: TurnDriver,
-	roundTrips: Pick<RoundTripBridge, "pendingIds" | "isEscalated">,
-	opts: PreemptCompactionOptions = {},
-): Promise<boolean> {
-	if (!driver.activeHandle || !turnBlockedOnPi(roundTrips)) return false;
-	const closeTimeoutMs = opts.closeTimeoutMs ?? DEFAULT_PREEMPT_CLOSE_TIMEOUT_MS;
-	const closed = driver.close("recycle", COMPACTION_PREEMPT_CAUSE).then(
-		() => "closed" as const,
-		(err: unknown) => {
-			opts.log?.("compaction-preempt-close-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
-			return "closed" as const;
-		},
-	);
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const timedOut = new Promise<"timeout">((resolve) => {
-		timer = setTimeout(() => resolve("timeout"), closeTimeoutMs);
-	});
-	const result = await Promise.race([closed, timedOut]);
-	if (timer !== undefined) clearTimeout(timer);
-	if (result === "timeout") {
-		opts.log?.("compaction-preempt-close-timeout", { closeTimeoutMs }, "warn");
-	}
-	opts.log?.("compaction-preempt", { cause: COMPACTION_PREEMPT_CAUSE }, "info");
-	return true;
+	return undefined;
 }
 
 function newAssistantMessage(model: Model<Api>): AssistantMessage {
@@ -483,7 +436,7 @@ function appendThinking(stream: AssistantMessageEventStream, state: BlockState, 
 	stream.push({ type: "thinking_delta", contentIndex: idx, delta, partial: state.partial });
 }
 
-function emitToolCallBlock(stream: AssistantMessageEventStream, state: BlockState, call: ParkedToolCall): void {
+function emitToolCallBlock(stream: AssistantMessageEventStream, state: BlockState, call: SubmittedResult): void {
 	closeText(stream, state);
 	closeThinking(stream, state);
 	ensureStarted(stream, state);
@@ -580,8 +533,8 @@ function dedupeImages(images: readonly PromptImageBlock[]): PromptImageBlock[] {
 	return out;
 }
 
-export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): BridgeStreamSimple {
-	let activeTurn: ActiveTurnSession | null = null;
+export function createAntigravityStream(deps: AntigravityStreamDeps): AntigravityStream {
+	let detached: { readonly session: ActiveTurnSession; readonly timestamps: readonly number[] } | null = null;
 	const sysCapWarned = new Set<string>();
 	const syncFallbackKeys = new Set<string>();
 
@@ -590,7 +543,6 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 
 	const deliverActivity = (session: ActiveTurnSession, activity: DriverActivity, replaying = false): void => {
 		if (!replaying) {
-			deps.onSubagentActivity?.(activity);
 			if (isNativeBackgroundLaunch(activity)) {
 				session.nativeBackgroundLaunched = true;
 			}
@@ -625,18 +577,16 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 				break;
 			}
 			case "tool_call": {
-				const canonicalPath = activity.path !== undefined && deps.canonicalizePath ? deps.canonicalizePath(activity.path) : activity.path;
 				const event: NativeDisplayEvent = {
 					callId: activity.callId,
 					name: activity.name,
 					status: activity.status,
 					...(activity.mcpServer !== undefined ? { mcpServer: activity.mcpServer } : {}),
-					...(canonicalPath !== undefined ? { path: canonicalPath } : {}),
+					...(activity.path !== undefined ? { path: activity.path } : {}),
 					...(activity.command !== undefined ? { command: activity.command } : {}),
 					...(activity.query !== undefined ? { query: activity.query } : {}),
 					...(activity.output !== undefined ? { output: activity.output } : {}),
 					...(activity.diff !== undefined ? { diff: activity.diff } : {}),
-					...(activity.callIdArgument !== undefined ? { callIdArgument: activity.callIdArgument } : {}),
 				};
 				if (deps.onNativeStep) {
 					const inlineTrace = deps.onNativeStep(event, session.nativeSteps);
@@ -656,32 +606,6 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 		}
 	};
 
-	const persistOnPark = (session: ActiveTurnSession): void => {
-		if (session.ephemeral) return;
-		const rotationGuard = session.isContinuationBase && deps.store.hasPendingCompactionHandoff(session.key);
-		if (rotationGuard) return;
-		const parkedConv = session.handle.conversationId() ?? deps.driver.snapshot().conversationId;
-		if (!parkedConv) return;
-		if (!session.existing) {
-			deps.store.set(session.key, {
-				conversationId: parkedConv,
-				updatedAt: Date.now(),
-				watermark: session.nextCount,
-				...(session.nextBoundary !== undefined ? { digestBoundary: session.nextBoundary } : {}),
-				...(session.settleSummaryId !== undefined ? { compactionFingerprint: session.settleSummaryId } : {}),
-				...buildSysFields(session.sysPlan, undefined, true, parkedConv),
-			});
-			deps.store.consumePendingCompactionHandoff(session.key);
-		} else if (session.sysPlan.ship === "update" && parkedConv === session.existing.conversationId) {
-			deps.store.set(session.key, {
-				...session.existing,
-				conversationId: parkedConv,
-				updatedAt: Date.now(),
-				...buildSysFields(session.sysPlan, session.existing, true, parkedConv),
-			});
-		}
-	};
-
 	const persistOnSettle = (session: ActiveTurnSession, outcome: TurnOutcome): void => {
 		if (session.ephemeral) return;
 		const convId = outcome.conversationId ?? session.handle.conversationId();
@@ -691,8 +615,7 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 			return;
 		}
 		if (outcome.status !== "OK" || outcome.aborted) return;
-		const rotationGuard = session.isContinuationBase && deps.store.hasPendingCompactionHandoff(session.key);
-		if (rotationGuard) {
+		if (!session.compactionHandoff && deps.store.hasPendingCompactionHandoff(session.key)) {
 			deps.log?.("rotation-binding-deferred", { conversation: convId, key: session.key }, "info");
 			return;
 		}
@@ -707,12 +630,41 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 		deps.store.consumePendingCompactionHandoff(session.key);
 	};
 
+	const finishWithOutcome = (
+		session: ActiveTurnSession,
+		stream: AssistantMessageEventStream,
+		blocks: BlockState,
+		outcome: TurnOutcome,
+	): void => {
+		const remaining = session.sanitizer.flush();
+		if (remaining) appendText(stream, blocks, remaining);
+		finalizeUsage(blocks, outcome.usage ?? session.latestUsage, session.toolBatches);
+		persistOnSettle(session, outcome);
+		const results = session.ephemeral ? [] : (deps.takeSubmittedResults?.() ?? []);
+		if (outcome.aborted || outcome.status === "ABORTED") {
+			finalizeStream(stream, blocks, "aborted", outcome.error ?? "Operation aborted");
+			return;
+		}
+		if (outcome.status === "ERROR") {
+			finalizeStream(stream, blocks, "error", outcome.error ?? "Antigravity turn failed");
+			return;
+		}
+		if (results.length > 0) {
+			for (const result of results) emitToolCallBlock(stream, blocks, result);
+			finalizeStream(stream, blocks, "toolUse");
+			return;
+		}
+		if (blocks.textIdx === null && blocks.thinkingIdx === null) ensureTextOpen(stream, blocks);
+		finalizeStream(stream, blocks, "stop");
+	};
+
 	const attachAndDrain = async (
 		session: ActiveTurnSession,
 		stream: AssistantMessageEventStream,
 		blocks: BlockState,
-		signal: AbortSignal | undefined,
+		options: SimpleStreamOptions | undefined,
 	): Promise<void> => {
+		const signal = options?.signal;
 		if (signal?.aborted) {
 			session.handle.abort("Operation aborted");
 			finalizeUsage(blocks, session.latestUsage, session.toolBatches);
@@ -722,107 +674,75 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 
 		ensureStarted(stream, blocks);
 
-		if (session.settled && session.settledOutcome) {
-			session.attached = {
-				stream,
-				blocks,
-				onPark: () => {},
-				onOutcome: () => {},
-			};
-			const buffered = session.bufferedActivities.splice(0, session.bufferedActivities.length);
-			for (const item of buffered) {
-				deliverActivity(session, item, true);
-			}
-			session.attached = null;
-			const remaining = session.sanitizer.flush();
-			if (remaining) appendText(stream, blocks, remaining);
-			finalizeUsage(blocks, session.settledOutcome.usage ?? session.latestUsage, session.toolBatches);
-			persistOnSettle(session, session.settledOutcome);
-			if (session.settledOutcome.aborted || session.settledOutcome.status === "ABORTED") {
-				finalizeStream(stream, blocks, "aborted", session.settledOutcome.error ?? "Operation aborted");
-			} else if (session.settledOutcome.status === "ERROR") {
-				finalizeStream(stream, blocks, "error", session.settledOutcome.error ?? "Antigravity turn failed");
-			} else {
-				if (blocks.textIdx === null && blocks.thinkingIdx === null) ensureTextOpen(stream, blocks);
-				finalizeStream(stream, blocks, "stop");
-			}
-			return;
-		}
-
-		let resolveEvent!: (
-			event:
-				| { readonly kind: "park"; readonly call: ParkedToolCall }
-				| { readonly kind: "outcome"; readonly outcome: TurnOutcome }
-				| { readonly kind: "abort" },
-		) => void;
-		const eventPromise = new Promise<
-			| { readonly kind: "park"; readonly call: ParkedToolCall }
-			| { readonly kind: "outcome"; readonly outcome: TurnOutcome }
-			| { readonly kind: "abort" }
-		>((resolve) => {
-			resolveEvent = resolve;
-		});
-
+		const { promise: ended, resolve: end } = Promise.withResolvers<AttachmentEnd>();
 		const onAbort = (): void => {
 			session.handle.abort("Operation aborted");
-			resolveEvent({ kind: "abort" });
+			end({ kind: "abort" });
 		};
 		signal?.addEventListener("abort", onAbort, { once: true });
 
-		session.attached = {
-			stream,
-			blocks,
-			onPark: (call) => resolveEvent({ kind: "park", call }),
-			onOutcome: (outcome) => resolveEvent({ kind: "outcome", outcome }),
-		};
-
-		const buffered = session.bufferedActivities.splice(0, session.bufferedActivities.length);
-		for (const item of buffered) {
+		session.attached = { stream, blocks, onOutcome: (outcome) => end({ kind: "outcome", outcome }) };
+		for (const item of session.bufferedActivities.splice(0, session.bufferedActivities.length)) {
 			deliverActivity(session, item, true);
 		}
+		if (session.settledOutcome) end({ kind: "outcome", outcome: session.settledOutcome });
 
-		const queuedPark = session.queuedParks.shift();
-		if (queuedPark) {
-			resolveEvent({ kind: "park", call: queuedPark });
-		}
+		const stopSteering = new AbortController();
+		const steering =
+			options?.liveSteering && !session.ephemeral
+				? pumpSteering(options.liveSteering, session.handle, stopSteering.signal).then(
+						(timestamps) => {
+							if (timestamps) end({ kind: "steered", timestamps });
+						},
+						(err: unknown) => {
+							deps.log?.("steering-failed", { error: err instanceof Error ? err.message : String(err) }, "warn");
+						},
+					)
+				: undefined;
 
-		const settled = await eventPromise;
-		signal?.removeEventListener("abort", onAbort);
+		const settled = await ended;
 		session.attached = null;
+		signal?.removeEventListener("abort", onAbort);
+		stopSteering.abort();
+		await steering;
 
-		if (settled.kind === "abort") {
-			finalizeUsage(blocks, session.latestUsage, session.toolBatches);
-			finalizeStream(stream, blocks, "aborted", "Operation aborted");
-			return;
+		switch (settled.kind) {
+			case "abort":
+				finalizeUsage(blocks, session.latestUsage, session.toolBatches);
+				finalizeStream(stream, blocks, "aborted", "Operation aborted");
+				return;
+			case "steered":
+				detached = { session, timestamps: settled.timestamps };
+				blocks.partial.usage = zeroUsage();
+				if (blocks.textIdx === null && blocks.thinkingIdx === null) ensureTextOpen(stream, blocks);
+				finalizeStream(stream, blocks, "stop");
+				return;
+			case "outcome":
+				finishWithOutcome(session, stream, blocks, settled.outcome);
+				return;
+			default: {
+				const unreachable: never = settled;
+				return unreachable;
+			}
 		}
+	};
 
-		if (settled.kind === "park") {
-			const flushed = session.sanitizer.flush();
-			if (flushed) appendText(stream, blocks, flushed);
-			emitToolCallBlock(stream, blocks, settled.call);
-			finalizeUsage(blocks, session.latestUsage, session.toolBatches);
-			persistOnPark(session);
-			finalizeStream(stream, blocks, "toolUse");
-			return;
-		}
+	const resumesSteeredTurn = (session: ActiveTurnSession, timestamps: readonly number[], messages: readonly Message[]): boolean => {
+		const beside = messagesBesideSteer(messages, timestamps);
+		if (!beside) return false;
+		if (beside.some((message) => extractImagesFromContent(message.content).length > 0)) return false;
+		const compact = deps.compactUserText ?? ((text: string) => text);
+		const prompt = beside
+			.map((message) => compact(blocksToText(message.content)).trim())
+			.filter((text) => text.length > 0)
+			.join("\n\n");
+		return prompt.length === 0 || session.handle.steer(prompt);
+	};
 
-		const flushed = session.sanitizer.flush();
-		if (flushed) appendText(stream, blocks, flushed);
-		finalizeUsage(blocks, settled.outcome.usage ?? session.latestUsage, session.toolBatches);
-		persistOnSettle(session, settled.outcome);
-
-		if (settled.outcome.aborted || settled.outcome.status === "ABORTED") {
-			finalizeStream(stream, blocks, "aborted", settled.outcome.error ?? "Operation aborted");
-			return;
-		}
-		if (settled.outcome.status === "ERROR") {
-			finalizeStream(stream, blocks, "error", settled.outcome.error ?? "Antigravity turn failed");
-			return;
-		}
-		if (blocks.textIdx === null && blocks.thinkingIdx === null) {
-			ensureTextOpen(stream, blocks);
-		}
-		finalizeStream(stream, blocks, "stop");
+	const abandonDetachedTurn = (): void => {
+		const abandoned = detached;
+		detached = null;
+		abandoned?.session.handle.abort("Operation aborted");
 	};
 
 	const runStream = async (
@@ -840,15 +760,8 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 			return;
 		}
 
-		const gateReason = deps.gateUnavailable?.();
-		if (gateReason) {
-			deps.log?.("turn-error", { reason: "approval-gate-unavailable", detail: gateReason }, "warn");
-			finalizeStream(stream, blocks, "error", `Approval gate is required but unavailable (${gateReason}).`);
-			return;
-		}
-
 		const cwd = options?.cwd ?? deps.resolveCwd?.() ?? process.cwd();
-		const key = makeSessionKey({ sessionId: options?.sessionId, cwd, lean: settings.leanAgent });
+		const key = makeSessionKey({ sessionId: options?.sessionId, cwd });
 		const ephemeral = isEphemeralCall(context, options);
 		const existing = ephemeral ? undefined : deps.store.get(key);
 		const compactionHandoff = !ephemeral && !existing?.conversationId && deps.store.hasPendingCompactionHandoff(key);
@@ -856,60 +769,20 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 		const messageCount = context.messages.length;
 		const settleBoundary = boundaryFingerprint(context.messages[messageCount - 1]);
 
-		const roundTrips = deps.roundTrips;
-		const collectibleIds = ephemeral || (compactionHandoff && !deps.driver.activeHandle) ? [] : (roundTrips?.pendingIds ?? []);
-		const matchedResults = collectToolResults(context.messages, collectibleIds);
-		const isContinuation = matchedResults.length > 0;
-
-		const escalatedNames: string[] = [];
-		if (roundTrips && isContinuation) {
-			for (const item of matchedResults) {
-				if (roundTrips.isEscalated?.(item.toolCallId)) {
-					escalatedNames.push(item.toolCallId);
+		if (!ephemeral && detached) {
+			const { session, timestamps } = detached;
+			if (session.key === key && resumesSteeredTurn(session, timestamps, context.messages)) {
+				detached = null;
+				if (!session.digestDropped) {
+					session.nextCount = messageCount;
+					session.nextBoundary = settleBoundary;
 				}
-				roundTrips.resolve(item.toolCallId, item.text, item.isError, item.images);
-			}
-		}
-
-		if (isContinuation && activeTurn && !activeTurn.settled && deps.driver.activeHandle === activeTurn.handle) {
-			activeTurn.nextCount = messageCount;
-			activeTurn.nextBoundary = settleBoundary;
-			if (!turnBlockedOnPi(roundTrips)) {
-				activeTurn.handle.resumeTimeouts();
-			}
-			await attachAndDrain(activeTurn, stream, blocks, options?.signal);
-			return;
-		}
-
-		const late: LateToolResult[] = [];
-		if (!ephemeral && !isContinuation && roundTrips) {
-			for (const item of collectToolResults(context.messages, roundTrips.deadIds ?? [])) {
-				const dead = roundTrips.consumeDead?.(item.toolCallId);
-				if (dead) {
-					late.push({
-						name: dead.name,
-						reason: dead.reason,
-						text: item.text,
-						isError: item.isError,
-						...(item.images.length > 0 ? { images: item.images } : {}),
-					});
-				}
-			}
-		}
-		if (!ephemeral && roundTrips?.claimAllUndelivered) {
-			late.push(...roundTrips.claimAllUndelivered());
-		}
-
-		if (isContinuation && late.length === 0) {
-			if (escalatedNames.length > 0) {
-				appendText(stream, blocks, `[bridge] ${escalatedNames.join(", ")} settled; results are available via bridge_poll_result.`);
-				finalizeStream(stream, blocks, "stop");
+				await attachAndDrain(session, stream, blocks, options);
 				return;
 			}
-			deps.log?.("turn-error", { reason: "tool-result-no-active-turn" }, "warn");
-			finalizeStream(stream, blocks, "error", "Tool result arrived but no Antigravity turn is running.");
-			return;
+			abandonDetachedTurn();
 		}
+		if (!ephemeral) await deps.onRequest?.(context);
 
 		const rawWatermark = existing?.watermark ?? 0;
 		const storedBoundary = existing?.digestBoundary;
@@ -917,12 +790,14 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 			rawWatermark === 0 || storedBoundary === undefined || storedBoundary === boundaryFingerprint(context.messages[rawWatermark - 1]);
 		const watermark = rawWatermark > 0 && boundaryTrusted ? rawWatermark : 0;
 
+		const ownProvider = deps.ownProvider ?? OWN_PROVIDER;
+		const resultReply = existing?.conversationId ? submittedResultReply(context.messages, ownProvider) : undefined;
 		const run = extractTrailingUserRun(context.messages, watermark, boundaryTrusted, deps.compactUserText);
+		const userPrompt = [resultReply, run.prompt].filter((part) => part).join("\n\n") || null;
 		const retryDecision = resolveRetryResume({
 			messages: context.messages,
-			userPrompt: run.prompt,
+			userPrompt,
 			hasImages: run.images.length > 0,
-			hasLateResults: late.length > 0,
 			hasBoundConversation: Boolean(existing?.conversationId),
 			isCompactionHandoff: compactionHandoff,
 			isEphemeral: ephemeral,
@@ -930,20 +805,13 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 
 		const isRetryResume = retryDecision.kind === "retry-resume";
 		const isCompactionResume = retryDecision.kind === "compaction-resume";
-		const basePrompt = retryDecision.kind !== "none" ? retryDecision.prompt : (run.prompt ?? "");
+		const prompt = retryDecision.kind !== "none" ? retryDecision.prompt : (userPrompt ?? "");
 
-		if (!basePrompt && run.images.length === 0 && late.length === 0) {
+		if (!prompt && run.images.length === 0) {
 			deps.log?.("turn-error", { reason: "no-user-message" }, "error");
 			finalizeStream(stream, blocks, "error", "No user message to send to Antigravity.");
 			return;
 		}
-
-		const isLateBoundDelivery = late.length > 0 && Boolean(existing?.conversationId);
-		const promptForPackage = isLateBoundDelivery
-			? buildLateResultPrompt(late, basePrompt || undefined)
-			: late.length > 0
-				? `${basePrompt}${basePrompt ? "\n\n" : ""}${buildLateResultPrompt(late)}`
-				: basePrompt;
 
 		const systemPromptText = deps.normalizeSystemPrompt ? deps.normalizeSystemPrompt(context) : defaultContextSystemPrompt(context);
 		const rawPromptAppend = deps.promptAppend?.();
@@ -953,14 +821,12 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 			syncFallbackKeys.delete(key);
 		}
 
-		const hasCodemode = deps.catalogHasTool?.("codemode") ?? deps.hasActiveTool?.("codemode") ?? false;
-		const hasBash = deps.hasActiveTool?.("bash") ?? true;
-		const requestImages: PromptImageBlock[] = [...run.images, ...late.flatMap((item) => item.images ?? [])];
+		const requestImages: PromptImageBlock[] = [...run.images];
 
 		const pkg = planAcpPromptPackage({
 			context,
 			options,
-			prompt: promptForPackage,
+			prompt,
 			runStart: run.runStart,
 			watermark,
 			bound: Boolean(existing?.conversationId),
@@ -976,17 +842,11 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 			compactionHandoff,
 			compactionResume: isCompactionResume,
 			isRetryResume,
-			isLateBoundDelivery,
+			isResultReply: resultReply !== undefined,
 			isEphemeral: ephemeral,
 			toolsDisabled,
-			ownProvider: deps.ownProvider ?? "antigravity",
-			promptBuildOptions: {
-				bridgeTools: settings.bridgeTools,
-				hasCodemode,
-				hasBash,
-				lean: settings.leanAgent,
-				...(userAppend !== undefined ? { userAppend } : {}),
-			},
+			ownProvider,
+			promptBuildOptions: userAppend !== undefined ? { userAppend } : {},
 			compactUserText: deps.compactUserText,
 			redact: deps.redact,
 			onOverBudget: (bytes) => {
@@ -1033,6 +893,9 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 
 		let sessionRef: ActiveTurnSession | undefined;
 		const earlyActivities: DriverActivity[] = [];
+		const startAbort = new AbortController();
+		const onStartAbort = (): void => startAbort.abort();
+		options?.signal?.addEventListener("abort", onStartAbort, { once: true });
 		let handle: TurnHandle;
 		try {
 			handle = await deps.driver.run({
@@ -1043,7 +906,7 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 				...(existing?.conversationId && !ephemeral ? { conversationId: existing.conversationId } : {}),
 				...(images.length > 0 ? { images } : {}),
 				...(pkg.resources.length > 0 ? { resources: pkg.resources } : {}),
-				signal: options?.signal,
+				signal: startAbort.signal,
 				turnTimeoutMs: Math.max(1, settings.turnTimeoutMin) * MS_PER_MINUTE,
 				inactivityTimeoutMs: Math.max(1, settings.inactivityTimeoutMin) * MS_PER_MINUTE,
 				onActivity: (activity) => {
@@ -1055,9 +918,6 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 				},
 			});
 		} catch (err) {
-			for (const item of late) {
-				if (item.callId) roundTrips?.unclaim?.(item.callId);
-			}
 			const msg = err instanceof Error ? err.message : String(err);
 			if (options?.signal?.aborted) {
 				finalizeStream(stream, blocks, "aborted", "Operation aborted");
@@ -1066,19 +926,23 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 			deps.log?.("turn-error", { reason: "driver-start-failed", error: msg }, "error");
 			finalizeStream(stream, blocks, "error", `Antigravity failed to start: ${msg}`);
 			return;
+		} finally {
+			options?.signal?.removeEventListener("abort", onStartAbort);
 		}
+
+		if (!ephemeral) deps.takeSubmittedResults?.();
 
 		const session: ActiveTurnSession = {
 			handle,
 			key,
 			ephemeral,
-			toolsDisabled,
-			isContinuationBase: isContinuation,
+			compactionHandoff,
 			existing,
 			sysPlan: pkg.sysPlan,
 			nativeSteps: settings.nativeSteps,
 			backgroundWatch: settings.backgroundWatch,
 			turnStartMs,
+			digestDropped: pkg.digestDropped,
 			nativeBackgroundLaunched: false,
 			nativeBackgroundNotified: false,
 			nextCount,
@@ -1089,40 +953,16 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 			latestUsage: undefined,
 			sanitizer: new StreamSanitizer(),
 			bufferedActivities: [],
-			queuedParks: [],
 			attached: null,
-			settled: false,
 		};
 		sessionRef = session;
-		activeTurn = session;
 		for (const early of earlyActivities) {
 			deliverActivity(session, early);
 		}
 
-		if (roundTrips?.subscribeParked) {
-			session.unsubscribeParked = roundTrips.subscribeParked((call) => {
-				if (session.settled) return;
-				if (session.toolsDisabled) {
-					roundTrips.resolve(call.callId, TOOLS_DISABLED_RESULT, true);
-					deps.log?.("bridge-call-refused", { tool: call.name, reason: "toolChoice none" }, "info");
-					return;
-				}
-				session.handle.pauseTimeouts();
-				if (session.attached) {
-					session.attached.onPark(call);
-				} else {
-					session.queuedParks.push(call);
-				}
-			});
-		}
-
 		void handle.outcome.then(
 			(outcome) => {
-				session.settled = true;
 				session.settledOutcome = outcome;
-				session.unsubscribeParked?.();
-				session.unsubscribeParked = undefined;
-				if (activeTurn === session) activeTurn = null;
 				if (
 					session.backgroundWatch &&
 					session.nativeBackgroundLaunched &&
@@ -1145,21 +985,17 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 					status: "ERROR",
 					error: err instanceof Error ? err.message : String(err),
 				};
-				session.settled = true;
 				session.settledOutcome = outcome;
-				session.unsubscribeParked?.();
-				session.unsubscribeParked = undefined;
-				if (activeTurn === session) activeTurn = null;
 				if (session.attached) {
 					session.attached.onOutcome(outcome);
 				}
 			},
 		);
 
-		await attachAndDrain(session, stream, blocks, options?.signal);
+		await attachAndDrain(session, stream, blocks, options);
 	};
 
-	return function streamSimple(model: Model<Api>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+	const streamSimple: BridgeStreamSimple = (model, context, options) => {
 		const stream = createAssistantMessageEventStream();
 		void runStream(stream, model, context, options).catch((err: unknown) => {
 			const partial = newAssistantMessage(model);
@@ -1170,4 +1006,6 @@ export function createAntigravityStreamSimple(deps: AntigravityStreamDeps): Brid
 		});
 		return stream;
 	};
+
+	return { streamSimple, abandonDetachedTurn };
 }

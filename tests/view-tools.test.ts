@@ -5,7 +5,8 @@ import path from "node:path";
 import type { SessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import type { CustomMessage, CustomMessagePayload, ExtensionContext, ExtensionTheme, MessageRenderer } from "@oh-my-pi/pi-coding-agent";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import type { BridgeSettings, DriverSnapshot, NativeDisplayEvent, PollRunData } from "../src/contracts.ts";
+import type { BridgeSettings, NativeDisplayEvent } from "../src/contracts.ts";
+import { DEFAULT_BRIDGE_SETTINGS } from "../src/host/plugin-settings.ts";
 import {
 	type AskAntigravityDeps,
 	type AskBackgroundRequest,
@@ -20,21 +21,10 @@ import {
 	NATIVE_EVENT_CARD,
 	nativeEventSummary,
 	nativeStepTrace,
-	POLL_RUN_CARD,
-	pollRunSummary,
 	registerCardRenderers,
 	renderNativeEventCard,
-	renderPollRunCard,
 	sanitizeCardText,
 } from "../src/view/cards.ts";
-import {
-	AGY_SUBCOMMANDS,
-	type AgyCommandContext,
-	type AgyCommandDeps,
-	createAgyCommand,
-	getAgyArgumentCompletions,
-	registerAgyCommand,
-} from "../src/view/command.ts";
 
 function isNativeJsxNode(value: JSXNode | undefined): boolean {
 	if (value === undefined || value === null || typeof value !== "object") return false;
@@ -73,38 +63,7 @@ function collectText(node: JSXNode | undefined): string {
 }
 
 function defaultSettings(overrides: Partial<BridgeSettings> = {}): BridgeSettings {
-	return {
-		binary: "",
-		bridgeTools: "all",
-		nativeSteps: "inline",
-		approvalsGateMode: "auto",
-		approvalsMode: "inherit",
-		digest: true,
-		handoff: "digest",
-		systemPrompt: true,
-		askTool: true,
-		webTools: false,
-		backgroundWatch: true,
-		leanAgent: false,
-		readOnly: false,
-		turnTimeoutMin: 15,
-		inactivityTimeoutMin: 5,
-		acpSessionTimeoutMs: 30_000,
-		acpUsageEstimate: "estimate",
-		defaultModel: "gemini-4-hydrogen",
-		defaultThinking: "medium",
-		debug: false,
-		...overrides,
-	};
-}
-
-function defaultSnapshot(): DriverSnapshot {
-	return {
-		state: "idle",
-		conversationId: "conv-12345678-abcd",
-		stats: { spawns: 1, turns: 3, reused: 2, reconnects: 0 },
-		lifecycle: [],
-	};
+	return { ...DEFAULT_BRIDGE_SETTINGS, ...overrides };
 }
 
 const dummyTheme = {} as ExtensionTheme;
@@ -115,22 +74,13 @@ describe("src/view/cards.ts", () => {
 		expect(sanitizeCardText(raw)).toBe("hello\n[31mworld\tindented");
 	});
 
-	test("nativeEventSummary and pollRunSummary produce concise labels", () => {
+	test("nativeEventSummary produces a concise label", () => {
 		const ev: NativeDisplayEvent = {
 			name: "edit_file",
 			status: "completed",
 			path: "/repo/src/app.ts",
 		};
 		expect(nativeEventSummary(ev)).toBe("[agy-native-event] ✓ edit_file /repo/src/app.ts");
-
-		const run: PollRunData = {
-			target: "bash",
-			count: 4,
-			firstAt: "2026-12-13T10:00:00.000Z",
-			lastAt: "2026-12-13T10:00:05.000Z",
-			state: "failed",
-		};
-		expect(pollRunSummary(run)).toBe("[agy-poll-run] bridge_poll_result → bash (x4, failed)");
 	});
 
 	test("nativeStepTrace formats inline markdown and dynamically extends diff fence", () => {
@@ -154,7 +104,7 @@ describe("src/view/cards.ts", () => {
 		expect(failedTrace).toContain("✗ run_command `bun test`: Exit code 1");
 	});
 
-	test("renderNativeEventCard and renderPollRunCard return native JSXNode without .render method", () => {
+	test("renderNativeEventCard returns native JSXNode without .render method", () => {
 		const ev: NativeDisplayEvent = {
 			name: "edit_file",
 			status: "completed",
@@ -171,18 +121,6 @@ describe("src/view/cards.ts", () => {
 		expect(isNativeJsxNode(expanded)).toBe(true);
 		expect(collectText(expanded)).toContain("/repo/src/index.ts");
 		expect(collectText(expanded)).toContain("+export const ok = true;");
-
-		const poll: PollRunData = {
-			target: "read",
-			count: 2,
-			firstAt: "2026-12-13T10:00:00.000Z",
-			lastAt: "2026-12-13T10:00:02.000Z",
-			state: "settled",
-		};
-		const pollNode = renderPollRunCard(poll, true, dummyTheme);
-		expect(isNativeJsxNode(pollNode)).toBe(true);
-		expect(collectText(pollNode)).toContain("Poll read (x2)");
-		expect(collectText(pollNode)).toContain("2 polls");
 	});
 
 	test("emitNativeEventStep supports inline mode with fileOp entry and cards mode with excludeFromContext", () => {
@@ -273,16 +211,13 @@ describe("src/view/cards.ts", () => {
 		expect([...ops.edited]).toEqual(["/repo/src/main.ts"]);
 	});
 
-	test("registerCardRenderers registers both native JSX message renderers", () => {
+	test("registerCardRenderers registers the native JSX message renderer", () => {
 		const renderers = new Map<string, MessageRenderer>();
 		registerCardRenderers({
 			registerMessageRenderer<T = unknown>(customType: string, renderer: MessageRenderer<T>): void {
 				renderers.set(customType, renderer as MessageRenderer);
 			},
 		});
-
-		expect(renderers.has(NATIVE_EVENT_CARD)).toBe(true);
-		expect(renderers.has(POLL_RUN_CARD)).toBe(true);
 
 		const evMsg: CustomMessage<NativeDisplayEvent> = {
 			role: "custom",
@@ -294,150 +229,6 @@ describe("src/view/cards.ts", () => {
 		};
 		const rendered = renderers.get(NATIVE_EVENT_CARD)?.(evMsg, { expanded: false }, dummyTheme);
 		expect(isNativeJsxNode(rendered as JSXNode | undefined)).toBe(true);
-	});
-});
-
-describe("src/view/command.ts", () => {
-	function makeDeps(overrides: Partial<AgyCommandDeps> = {}): {
-		deps: AgyCommandDeps;
-		stdout: string[];
-		getSettings: () => BridgeSettings;
-	} {
-		let settings = defaultSettings();
-		const stdout: string[] = [];
-		const deps: AgyCommandDeps = {
-			getSettings: () => settings,
-			updateSettings: (patch) => {
-				settings = { ...settings, ...patch };
-				return settings;
-			},
-			getSnapshot: () => defaultSnapshot(),
-			getBoundSessionCount: () => 2,
-			getMcpPort: () => 43210,
-			getModels: () => [
-				{
-					id: "gemini-4-hydrogen",
-					name: "Gemini 4 Hydrogen",
-					reasoning: true,
-					efforts: ["low", "medium", "high"],
-					contextWindow: 1_000_000,
-					maxTokens: 65_536,
-				},
-			],
-			clearSessions: () => 2,
-			runDoctor: () => "Doctor OK",
-			getAuthInfo: () => "Run agy login",
-			getAccountInfo: () => "user@example.com",
-			getQuotaInfo: () => "Quota 95%",
-			listArtifacts: () => [{ id: "a1", name: "plan.md", path: "/tmp/plan.md" }],
-			openArtifact: (id) => `Opened ${id}`,
-			listTasks: () => [{ id: "t1", title: "Build", status: "running" }],
-			tailTask: (id) => `Tailing ${id}`,
-			writeStdout: (chunk) => {
-				stdout.push(chunk);
-			},
-			...overrides,
-		};
-		return { deps, stdout, getSettings: () => settings };
-	}
-
-	function makePrintCtx(): AgyCommandContext {
-		return {
-			hasUI: false,
-			mode: "print",
-		};
-	}
-
-	function makeTuiCtx(selectChoice?: string): {
-		ctx: AgyCommandContext;
-		notifications: { message: string; type?: string }[];
-	} {
-		const notifications: { message: string; type?: string }[] = [];
-		const ctx: AgyCommandContext = {
-			hasUI: true,
-			mode: "tui",
-			ui: {
-				notify(message: string, type?: "info" | "warning" | "error") {
-					notifications.push({ message, type });
-				},
-				async select() {
-					return selectChoice;
-				},
-			},
-		};
-		return { ctx, notifications };
-	}
-
-	test("getAgyArgumentCompletions completes all subcommands and nested modes", () => {
-		const all = getAgyArgumentCompletions("");
-		expect(all?.map((item) => item.value)).toEqual([...AGY_SUBCOMMANDS]);
-
-		const st = getAgyArgumentCompletions("st");
-		expect(st?.map((item) => item.value)).toEqual(["status", "steps"]);
-
-		const toolsModes = getAgyArgumentCompletions("tools ");
-		expect(toolsModes?.map((item) => item.value)).toEqual(["tools all", "tools codemode", "tools mcp", "tools none"]);
-
-		const stepsModes = getAgyArgumentCompletions("steps c");
-		expect(stepsModes?.map((item) => item.value)).toEqual(["steps cards"]);
-	});
-
-	test("print mode writes subcommand reports to stdout", async () => {
-		const { deps, stdout, getSettings } = makeDeps();
-		const cmd = createAgyCommand(deps);
-		const ctx = makePrintCtx();
-
-		await cmd.handler("status", ctx);
-		expect(stdout.join("")).toContain("driver:     idle");
-		expect(stdout.join("")).toContain("port 43210");
-
-		stdout.length = 0;
-		await cmd.handler("doctor", ctx);
-		expect(stdout.join("")).toBe("Doctor OK\n");
-
-		stdout.length = 0;
-		await cmd.handler("clear", ctx);
-		expect(stdout.join("")).toContain("2");
-
-		stdout.length = 0;
-		await cmd.handler("tools codemode", ctx);
-		expect(getSettings().bridgeTools).toBe("codemode");
-
-		stdout.length = 0;
-		await cmd.handler("steps cards", ctx);
-		expect(getSettings().nativeSteps).toBe("cards");
-
-		stdout.length = 0;
-		await cmd.handler("artifacts open a1", ctx);
-		expect(stdout.join("")).toBe("Opened a1\n");
-
-		stdout.length = 0;
-		await cmd.handler("tasks tail t1", ctx);
-		expect(stdout.join("")).toBe("Tailing t1\n");
-
-		stdout.length = 0;
-		await cmd.handler("settings", ctx);
-		expect(stdout.join("")).toContain("bridgeTools:         codemode");
-	});
-
-	test("TUI mode uses ctx.ui.select and ctx.ui.notify", async () => {
-		const { deps } = makeDeps();
-		const registered: string[] = [];
-		registerAgyCommand(
-			{
-				registerCommand(name) {
-					registered.push(name);
-				},
-			},
-			deps,
-		);
-		expect(registered).toEqual(["agy"]);
-
-		const cmd = createAgyCommand(deps);
-		const { ctx, notifications } = makeTuiCtx("quota");
-		await cmd.handler("", ctx);
-		expect(notifications).toHaveLength(1);
-		expect(notifications[0]?.message).toBe("Quota 95%");
 	});
 });
 
@@ -621,29 +412,25 @@ describe("src/tools/ask-antigravity.ts", () => {
 		expect(calls).toHaveLength(2);
 	});
 
-	test("allows mode: plan in readOnly with review guardrails and refuses accept-edits", async () => {
-		const { tool, calls } = makeTool({
-			getSettings: () => defaultSettings({ readOnly: true }),
-		});
+	test("sends the review-only guard for plan runs and not for accept-edits runs", async () => {
+		const { tool, calls } = makeTool();
 
-		const refusedDefault = await tool.execute("tc-ro-1", { prompt: "Edit file" }, undefined, undefined, makeCtx());
-		expect(refusedDefault.isError).toBe(true);
-		expect(refusedDefault.details?.status).toBe("REFUSED");
-
-		const refusedExplicit = await tool.execute("tc-ro-2", { prompt: "Edit file", mode: "accept-edits" }, undefined, undefined, makeCtx());
-		expect(refusedExplicit.isError).toBe(true);
-		expect(refusedExplicit.details?.status).toBe("REFUSED");
-		expect(calls).toHaveLength(0);
-
-		const planRes = await tool.execute("tc-ro-3", { prompt: "Review auth flow", mode: "plan" }, undefined, undefined, makeCtx());
+		const planRes = await tool.execute("tc-plan-1", { prompt: "Review auth flow", mode: "plan" }, undefined, undefined, makeCtx());
 		expect(planRes.isError).toBeUndefined();
-		expect(calls).toHaveLength(1);
 		expect(calls[0]?.mode).toBe("plan");
 		expect(calls[0]?.digest).toBe(true);
 		expect(calls[0]?.prompt).toContain(PLAN_MODE_GUARD);
 		expect(calls[0]?.prompt).toContain(DIGEST_MODE_INSTRUCTION);
 		expect(planRes.details?.mode).toBe("plan");
 		expect(planRes.details?.digest).toBe(true);
+
+		await tool.execute("tc-plan-2", { prompt: "Edit file", mode: "accept-edits" }, undefined, undefined, makeCtx());
+		expect(calls[1]?.mode).toBe("accept-edits");
+		expect(calls[1]?.prompt).not.toContain(PLAN_MODE_GUARD);
+
+		await tool.execute("tc-plan-3", { prompt: "Edit file" }, undefined, undefined, makeCtx());
+		expect(calls[2]?.mode).toBe("accept-edits");
+		expect(calls[2]?.prompt).not.toContain(PLAN_MODE_GUARD);
 	});
 
 	test("honors explicit digest overrides for plan and accept-edits modes", async () => {

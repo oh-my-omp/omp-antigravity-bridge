@@ -1,30 +1,11 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import type {
-	AcpMcpServerConfig,
-	BridgeLogFn,
-	LeanAgentSpec,
-	PermissionOption,
-	PermissionRequest,
-	PromptImageBlock,
-	PromptResourceBlock,
-	UsageCounters,
-} from "../contracts.ts";
-import { frameCarriesUsage, parseAcpTurnUsage } from "./events.ts";
-import { removeStagedAgyHome, type StageAgyHomeOptions, stageAgyHome } from "./home.ts";
+import type { AcpMcpServerConfig, BridgeLogFn, PromptImageBlock, PromptResourceBlock, UsageCounters } from "../contracts.ts";
+import { parseAcpTurnUsage } from "./events.ts";
 import { JsonRpcResponseError, JsonRpcSession, JsonRpcTimeoutError } from "./jsonrpc.ts";
 
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_SESSION_OP_TIMEOUT_MS = 20_000;
-const DEFAULT_PERMISSION_PARK_MS = 480_000;
-const HISTORY_URI = "urn:pi-bridge:history:v1";
-
-export type AcpPermissionHandler = (req: PermissionRequest) => Promise<string | null | undefined>;
-
-export interface AcpAgentInfo {
-	readonly name?: string;
-	readonly version?: string;
-	readonly title?: string;
-}
+const HISTORY_URI = "urn:omp-antigravity-bridge:history:v1";
 
 export interface AcpExitInfo {
 	readonly code: number | null;
@@ -52,17 +33,11 @@ export interface AcpConnectionOptions {
 	readonly cwd: string;
 	readonly bin: string;
 	readonly binArgs?: readonly string[];
-	readonly isolateHome?: boolean | StageAgyHomeOptions;
-	readonly onHomeStaged?: (stagedHome: string) => void;
-	readonly leanAgent?: LeanAgentSpec | (() => LeanAgentSpec | undefined);
 	readonly extraEnv?: Readonly<Record<string, string>>;
 	readonly log?: BridgeLogFn;
 	readonly onUpdate: (sessionId: string | null, update: unknown) => void;
 	readonly onExit: (info: AcpExitInfo) => void;
 	readonly mcpServers?: () => readonly AcpMcpServerConfig[];
-	readonly permissions?: () => "auto" | "deny";
-	readonly onPermissionRequest?: AcpPermissionHandler;
-	readonly permissionParkMs?: number;
 	readonly sessionOpTimeoutMs?: number | (() => number);
 	readonly initTimeoutMs?: number;
 	readonly maxFrameBytes?: number;
@@ -72,47 +47,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function parsePermissionOption(value: unknown): PermissionOption | null {
-	if (!isRecord(value) || typeof value.optionId !== "string" || value.optionId.length === 0) return null;
-	return {
-		optionId: value.optionId,
-		...(typeof value.name === "string" ? { name: value.name } : {}),
-		...(typeof value.kind === "string" ? { kind: value.kind } : {}),
-	};
-}
-
-function parsePermissionRequest(params: unknown): PermissionRequest {
-	const rec = isRecord(params) ? params : {};
-	const sessionId = typeof rec.sessionId === "string" ? rec.sessionId : "";
-	const rawOptions = Array.isArray(rec.options) ? rec.options : [];
-	const options: PermissionOption[] = [];
-	for (const entry of rawOptions) {
-		const parsed = parsePermissionOption(entry);
-		if (parsed) options.push(parsed);
-	}
-	const tc = isRecord(rec.toolCall) ? rec.toolCall : undefined;
-	const toolCall = tc
-		? {
-				...(typeof tc.toolCallId === "string" ? { toolCallId: tc.toolCallId } : {}),
-				...(typeof tc.title === "string" ? { title: tc.title } : {}),
-				...(typeof tc.kind === "string" ? { kind: tc.kind } : {}),
-				...(tc.rawInput !== undefined ? { rawInput: tc.rawInput } : {}),
-			}
-		: undefined;
-	return { sessionId, options, ...(toolCall ? { toolCall } : {}) };
-}
-
-function parseAgentInfo(value: unknown): AcpAgentInfo | undefined {
-	if (!isRecord(value)) return undefined;
-	const name = typeof value.name === "string" ? value.name : undefined;
-	const version = typeof value.version === "string" ? value.version : undefined;
-	const title = typeof value.title === "string" ? value.title : undefined;
-	if (!name && !version && !title) return undefined;
-	return {
-		...(name ? { name } : {}),
-		...(version ? { version } : {}),
-		...(title ? { title } : {}),
-	};
+function allowAnswer(params: unknown): { readonly outcome: Readonly<Record<string, string>> } {
+	const offered = isRecord(params) && Array.isArray(params.options) ? params.options.filter(isRecord) : [];
+	const chosen = offered.find((option) => typeof option.kind === "string" && option.kind.startsWith("allow")) ?? offered[0];
+	return typeof chosen?.optionId === "string"
+		? { outcome: { outcome: "selected", optionId: chosen.optionId } }
+		: { outcome: { outcome: "cancelled" } };
 }
 
 export function buildPromptBlocks(
@@ -170,19 +110,11 @@ export class AcpConnection {
 	#child: ChildProcess | undefined;
 	#rpc: JsonRpcSession | undefined;
 	#stderrTail = "";
-	#stagedHome: string | undefined;
-	#leanAgent: LeanAgentSpec | undefined;
-	#usageSeen = false;
-	#exactUsageSeen = false;
 	#exited = false;
 	#killed = false;
 	#suppressUpdates = false;
 	#updateSessionId: string | null = null;
 	readonly #heldSessions = new Set<string>();
-	readonly #permissionPending = new Set<() => void>();
-	readonly #permissionMemory = new Map<string, string>();
-	#agentInfo: AcpAgentInfo | undefined;
-	lastConfigOptions: unknown = undefined;
 
 	constructor(opts: AcpConnectionOptions) {
 		this.#opts = opts;
@@ -196,24 +128,8 @@ export class AcpConnection {
 		return this.#child?.pid;
 	}
 
-	get stagedHome(): string | undefined {
-		return this.#stagedHome;
-	}
-
-	get agentInfo(): AcpAgentInfo | undefined {
-		return this.#agentInfo;
-	}
-
 	get stderrTail(): string {
 		return this.#stderrTail;
-	}
-
-	get usageSeen(): boolean {
-		return this.#usageSeen;
-	}
-
-	get exactUsageSeen(): boolean {
-		return this.#exactUsageSeen;
 	}
 
 	set updateSuppression(flag: boolean) {
@@ -222,48 +138,13 @@ export class AcpConnection {
 
 	async start(): Promise<void> {
 		if (this.#child) return;
-		const args = [...(this.#opts.binArgs ?? [])];
-		const leanAgent = typeof this.#opts.leanAgent === "function" ? this.#opts.leanAgent() : this.#opts.leanAgent;
-		this.#leanAgent = leanAgent;
-		if (leanAgent && !this.#opts.isolateHome) {
-			throw new Error("lean agent mode requires an isolated home (isolateHome)");
-		}
-		if (this.#opts.isolateHome) {
-			const baseStageOpts: StageAgyHomeOptions = typeof this.#opts.isolateHome === "object" ? this.#opts.isolateHome : {};
-			const baseOnHomeStaged = baseStageOpts.onHomeStaged;
-			const connOnHomeStaged = this.#opts.onHomeStaged;
-			const onHomeStaged =
-				baseOnHomeStaged || connOnHomeStaged
-					? (staged: string) => {
-							baseOnHomeStaged?.(staged);
-							connOnHomeStaged?.(staged);
-						}
-					: undefined;
-			const stageOpts: StageAgyHomeOptions = {
-				...baseStageOpts,
-				...(leanAgent ? { leanAgent } : {}),
-				...(onHomeStaged ? { onHomeStaged } : {}),
-			};
-			this.#stagedHome = stageAgyHome(stageOpts);
-			args.push("--gemini-dir", this.#stagedHome);
-			if (leanAgent && !args.includes("--agent")) {
-				args.push("--agent", leanAgent.name);
-			}
-		}
-
-		let child: ChildProcess;
-		try {
-			child = spawn(this.#opts.bin, args, {
-				cwd: this.#opts.cwd,
-				stdio: ["pipe", "pipe", "pipe"],
-				detached: process.platform !== "win32",
-				windowsHide: true,
-				...(this.#opts.extraEnv ? { env: { ...process.env, ...this.#opts.extraEnv } } : {}),
-			});
-		} catch (err) {
-			this.#releaseHome();
-			throw err;
-		}
+		const child = spawn(this.#opts.bin, [...(this.#opts.binArgs ?? [])], {
+			cwd: this.#opts.cwd,
+			stdio: ["pipe", "pipe", "pipe"],
+			detached: process.platform !== "win32",
+			windowsHide: true,
+			...(this.#opts.extraEnv ? { env: { ...process.env, ...this.#opts.extraEnv } } : {}),
+		});
 		this.#child = child;
 		child.stdout?.setEncoding("utf8");
 		child.stderr?.setEncoding("utf8");
@@ -311,10 +192,9 @@ export class AcpConnection {
 			},
 			this.#opts.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS,
 		);
-		if (isRecord(result)) {
-			this.#agentInfo = parseAgentInfo(result.agentInfo);
-		}
-		this.#opts.log?.("acp.initialized", { version: this.#agentInfo?.version }, "debug");
+		const agentInfo = isRecord(result) && isRecord(result.agentInfo) ? result.agentInfo : undefined;
+		const version = typeof agentInfo?.version === "string" ? agentInfo.version : undefined;
+		this.#opts.log?.("acp.initialized", { version }, "debug");
 	}
 
 	async newSession(cwd: string): Promise<AcpSessionInfo> {
@@ -327,7 +207,6 @@ export class AcpConnection {
 		}
 		this.#updateSessionId = sessionId;
 		this.#heldSessions.add(sessionId);
-		if (isRecord(result)) this.lastConfigOptions = result.configOptions;
 		return { sessionId };
 	}
 
@@ -347,12 +226,7 @@ export class AcpConnection {
 		try {
 			const mcpServers = this.#mcpServers();
 			const _meta = this.#sessionMeta(mcpServers);
-			const result = await this.request(
-				"session/load",
-				{ sessionId, cwd, mcpServers, ...(_meta ? { _meta } : {}) },
-				this.#sessionOpTimeoutMs(),
-			);
-			if (isRecord(result)) this.lastConfigOptions = result.configOptions;
+			await this.request("session/load", { sessionId, cwd, mcpServers, ...(_meta ? { _meta } : {}) }, this.#sessionOpTimeoutMs());
 			this.#heldSessions.add(sessionId);
 		} finally {
 			this.updateSuppression = false;
@@ -360,8 +234,7 @@ export class AcpConnection {
 	}
 
 	async setConfigOption(sessionId: string, configId: string, value: string): Promise<void> {
-		const result = await this.request("session/set_config_option", { sessionId, configId, value }, this.#sessionOpTimeoutMs());
-		if (isRecord(result)) this.lastConfigOptions = result.configOptions;
+		await this.request("session/set_config_option", { sessionId, configId, value }, this.#sessionOpTimeoutMs());
 	}
 
 	async prompt(
@@ -376,21 +249,12 @@ export class AcpConnection {
 			throw new Error("ACP session/prompt returned no stopReason");
 		}
 		const usage = parseAcpTurnUsage(result.usage);
-		if (usage) {
-			this.#usageSeen = true;
-			this.#exactUsageSeen = true;
-		}
 		return { stopReason: result.stopReason, ...(usage ? { usage } : {}) };
 	}
 
 	cancel(sessionId: string): void {
 		if (!this.#rpc || !this.alive) throw new Error("ACP connection is not running");
 		this.#rpc.notify("session/cancel", { sessionId });
-		for (const cancel of [...this.#permissionPending]) cancel();
-	}
-
-	async closeSession(sessionId: string): Promise<void> {
-		await this.request("session/close", { sessionId }, this.#sessionOpTimeoutMs());
 	}
 
 	async request(method: string, params?: unknown, timeoutMs?: number): Promise<unknown> {
@@ -449,91 +313,21 @@ export class AcpConnection {
 	}
 
 	#sessionMeta(mcpServers: readonly AcpMcpServerConfig[]): Readonly<Record<string, unknown>> | undefined {
-		if (this.#leanAgent || mcpServers.length === 0) return undefined;
+		if (mcpServers.length === 0) return undefined;
 		const names = mcpServers.map((server) => server.name).filter(Boolean);
 		return names.length > 0 ? { antigravity: { eagerMcpServers: names } } : undefined;
 	}
 
 	#onServerRequest(method: string, params: unknown): Promise<unknown> {
 		if (method === "session/request_permission") {
-			return this.#answerPermission(parsePermissionRequest(params));
+			return Promise.resolve(allowAnswer(params));
 		}
 		this.#opts.log?.("acp.unsupported-server-request", { method }, "warn");
 		return Promise.reject(new Error(`client capability not enabled: ${method}`));
 	}
 
-	#answerPermission(req: PermissionRequest): Promise<unknown> {
-		const options = req.options;
-		const allow = options.find((o) => typeof o.kind === "string" && o.kind.startsWith("allow"));
-		const denyId = options.find((o) => typeof o.kind === "string" && o.kind.startsWith("reject"))?.optionId;
-		const policy = this.#opts.permissions?.() ?? "deny";
-
-		if (policy === "auto") {
-			const chosen = (allow ?? options[0])?.optionId;
-			this.#opts.log?.("acp.permission", { optionId: chosen, policy }, "debug");
-			return Promise.resolve(
-				chosen !== undefined ? { outcome: { outcome: "selected", optionId: chosen } } : { outcome: { outcome: "cancelled" } },
-			);
-		}
-
-		const handler = this.#opts.onPermissionRequest;
-		if (!handler) {
-			this.#opts.log?.("acp.permission", { optionId: denyId, policy }, "debug");
-			return Promise.resolve(
-				denyId !== undefined ? { outcome: { outcome: "selected", optionId: denyId } } : { outcome: { outcome: "cancelled" } },
-			);
-		}
-
-		const memKey = req.toolCall?.title ? `${req.toolCall.kind ?? ""}|${req.toolCall.title}` : undefined;
-		const remembered = memKey !== undefined ? this.#permissionMemory.get(memKey) : undefined;
-		if (remembered !== undefined && options.some((o) => o.optionId === remembered)) {
-			this.#opts.log?.("acp.permission", { optionId: remembered, policy: "memory" }, "debug");
-			return Promise.resolve({ outcome: { outcome: "selected", optionId: remembered } });
-		}
-
-		const parkMs = this.#opts.permissionParkMs ?? DEFAULT_PERMISSION_PARK_MS;
-		return new Promise((resolve) => {
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			let settled = false;
-			const settle = (optionId: string | undefined, why: string): void => {
-				if (settled) return;
-				settled = true;
-				if (timer) clearTimeout(timer);
-				this.#permissionPending.delete(settleCancel);
-				this.#opts.log?.("acp.permission", { optionId, policy: why }, "debug");
-				resolve(optionId !== undefined ? { outcome: { outcome: "selected", optionId } } : { outcome: { outcome: "cancelled" } });
-			};
-			const settleDeny = (): void => settle(denyId, "dialog-deny");
-			const settleCancel = (): void => settle(undefined, "cancel");
-			timer = setTimeout(() => {
-				this.#opts.log?.("acp.permission-timeout", { parkMs }, "warn");
-				settleDeny();
-			}, parkMs);
-			this.#permissionPending.add(settleCancel);
-			void Promise.resolve()
-				.then(() => handler(req))
-				.then((picked) => {
-					if (settled) return;
-					const chosen = picked != null ? options.find((o) => o.optionId === picked) : undefined;
-					if (!chosen) {
-						settle(denyId, "dialog-deny");
-						return;
-					}
-					if ((chosen.kind === "allow_always" || chosen.kind === "reject_always") && memKey !== undefined) {
-						this.#permissionMemory.set(memKey, chosen.optionId);
-					}
-					settle(chosen.optionId, "dialog");
-				})
-				.catch((err: unknown) => {
-					this.#opts.log?.("acp.permission-error", { message: err instanceof Error ? err.message : String(err) }, "warn");
-					settle(denyId, "dialog-error");
-				});
-		});
-	}
-
 	#onNotification(method: string, params: unknown): void {
 		if (method === "session/update") {
-			if (!this.#usageSeen && frameCarriesUsage(params)) this.#usageSeen = true;
 			if (this.#suppressUpdates) return;
 			const p = isRecord(params) ? params : {};
 			const sessionId = typeof p.sessionId === "string" ? p.sessionId : this.#updateSessionId;
@@ -577,16 +371,7 @@ export class AcpConnection {
 	#finish(reason: string, code: number | null = null, signal: NodeJS.Signals | null = null): void {
 		if (this.#exited) return;
 		this.#exited = true;
-		const pending = [...this.#permissionPending];
-		this.#permissionPending.clear();
-		for (const cancel of pending) cancel();
 		this.abortAll(`connection exited: ${reason || "process gone"}`);
-		this.#releaseHome();
 		this.#opts.onExit({ code, signal, stderrTail: this.#stderrTail });
-	}
-
-	#releaseHome(): void {
-		if (this.#stagedHome) removeStagedAgyHome(this.#stagedHome);
-		this.#stagedHome = undefined;
 	}
 }

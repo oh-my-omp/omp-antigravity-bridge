@@ -2,11 +2,9 @@ import path from "node:path";
 import type { FileOperations, SessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ExtensionAPI, ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
 import { type JSX, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
-import type { NativeDisplayEvent, NativeStepsMode, PollRunData } from "../contracts.ts";
+import type { NativeDisplayEvent, NativeStepsMode } from "../contracts.ts";
 
 export const NATIVE_EVENT_CARD = "agy-native-event";
-export const POLL_RUN_CARD = "agy-poll-run";
-export const POLL_TOOL_NAME = "bridge_poll_result";
 
 export const ACP_MUTATING_TOOLS: ReadonlySet<string> = new Set([
 	"edit_file",
@@ -31,24 +29,9 @@ function isNativeStatus(value: unknown): value is NativeDisplayEvent["status"] {
 	return value === "started" || value === "completed" || value === "failed";
 }
 
-function isPollState(value: unknown): value is PollRunData["state"] {
-	return value === "running" || value === "settled" || value === "failed";
-}
-
 function isNativeDisplayEvent(value: unknown): value is NativeDisplayEvent {
 	if (!isRecord(value)) return false;
 	return typeof value.name === "string" && isNativeStatus(value.status);
-}
-
-function isPollRunData(value: unknown): value is PollRunData {
-	if (!isRecord(value)) return false;
-	return (
-		typeof value.target === "string" &&
-		typeof value.count === "number" &&
-		typeof value.firstAt === "string" &&
-		typeof value.lastAt === "string" &&
-		isPollState(value.state)
-	);
 }
 
 function firstLine(value: string | undefined): string | undefined {
@@ -90,11 +73,6 @@ export function nativeEventSummary(event: NativeDisplayEvent): string {
 	const detail = event.path ?? firstLine(event.query)?.slice(0, 160) ?? firstLine(event.command)?.slice(0, 160);
 	const mark = event.status === "failed" ? "✗" : "✓";
 	return `[${NATIVE_EVENT_CARD}] ${mark} ${event.name}${detail ? ` ${detail}` : ""}`;
-}
-
-export function pollRunSummary(run: PollRunData): string {
-	const failedSuffix = run.state === "failed" ? ", failed" : "";
-	return `[${POLL_RUN_CARD}] ${POLL_TOOL_NAME} → ${run.target} (x${run.count}${failedSuffix})`;
 }
 
 export function nativeStepTrace(event: NativeDisplayEvent): string {
@@ -164,41 +142,6 @@ export function renderNativeEventCard(data: unknown, expanded: boolean, _theme?:
 				children.push(node("text", { spans: [{ t: line, s: "toolOutput" }] }));
 			}
 		}
-	}
-
-	return node("col", { gap: "none", children });
-}
-
-function formatPollTime(iso: string): string {
-	const parsed = new Date(iso);
-	return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleTimeString();
-}
-
-export function renderPollRunCard(data: unknown, expanded: boolean, _theme?: ExtensionTheme): JSXNode | undefined {
-	const run = isPollRunData(data) ? data : undefined;
-	const count = run?.count ?? 0;
-	const failedSuffix = run?.state === "failed" ? ", failed" : "";
-	const label = `Poll ${run?.target ?? "bridge call"} (x${count}${failedSuffix})`;
-
-	const children: JSXNode[] = [
-		node("row", {
-			gap: "sm",
-			align: "baseline",
-			children: [
-				node("text", { spans: [{ t: "♊︎", s: "accent" }] }),
-				node("text", { spans: [{ t: POLL_TOOL_NAME, s: "toolTitle" }] }),
-				node("text", { spans: [{ t: label, s: "muted" }], truncate: "end" }),
-			],
-		}),
-	];
-
-	if (expanded && run !== undefined) {
-		const unit = count === 1 ? "poll" : "polls";
-		children.push(
-			node("text", {
-				spans: [{ t: `${count} ${unit}, ${formatPollTime(run.firstAt)} → ${formatPollTime(run.lastAt)}`, s: "dim" }],
-			}),
-		);
 	}
 
 	return node("col", { gap: "none", children });
@@ -281,8 +224,5 @@ export function collectNativeFileOps(entries: readonly SessionEntry[], into?: Fi
 export function registerCardRenderers(pi: Pick<CardHost, "registerMessageRenderer">): void {
 	pi.registerMessageRenderer(NATIVE_EVENT_CARD, (message, { expanded }, theme): JSXNode | undefined =>
 		renderNativeEventCard(message.details, expanded, theme),
-	);
-	pi.registerMessageRenderer(POLL_RUN_CARD, (message, { expanded }, theme): JSXNode | undefined =>
-		renderPollRunCard(message.details, expanded, theme),
 	);
 }
