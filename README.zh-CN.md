@@ -16,7 +16,7 @@
 
 **请对方帮忙**
 
-- **提问要写什么** — 功能：要求发起调用的模型写清现状和出处、要做什么、答案会影响什么、风险，以及自己的疑问，不列选项，不写倾向的答案，也不诱导；工具不检查写出的文本。时机：模型读取 `AskAntigravity` 或 `AskOmp` 的 `prompt` 参数说明时。实例：`Never preset an answer or a stance`。
+- **提问要写什么** — 功能：要求发起调用的模型写清现状和出处、要做什么、答案会影响什么、风险，以及自己的疑问，不列选项，不写倾向的答案，也不诱导；工具不检查写出的文本。时机：模型读取 `AskAntigravity` 或 `AskOmp` 的 `prompt` 参数说明时。实例：询问会话丢失怎么修时，提问写出丢失情况和约束，不写项目笔记里列出的修法。
 - **`AskAntigravity`** — 功能：把一项独立任务交给另一个 agy 进程并取回答案；`plan` 要求 agy 只审阅，`conversationId` 续接之前的运行，`includeContext` 附上当前对话，`background` 立即返回。时机：`omp` 的模型调用它时；会话本身用的就是 Antigravity 模型时会拒绝。实例：模型在这类调用前读取 `help://AskAntigravity/modes` 和 `help://AskAntigravity/runs` 里的细节。
 - **`AskOmp`** — 功能：供 agy 使用的 MCP 服务，在当前工作区另起一个 `omp` 进程并返回它的回答，与已经打开的 `omp` 会话没有关系。时机：agy 调用 `AskOmp` 时；超过 150 秒还没有答案时，用 `AskOmpResult` 继续等。实例：`{"prompt": "…", "model": "anthropic/claude-haiku-5-5"}`；把返回的编号填进 `conversation` 就能接着问。
 
